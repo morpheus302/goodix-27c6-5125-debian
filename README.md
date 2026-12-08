@@ -44,7 +44,7 @@ Sur Debian 13 (trixie), ce PC ou la MatePad elle-même :
 ```sh
 sudo apt install build-essential meson ninja-build pkgconf libglib2.0-dev \
     libgusb-dev libusb-1.0-0-dev libssl-dev dpkg-dev fprintd git
-./build-deb.sh                  # -> dist/goodix-27c6-5125_3.0.1-4~debian13_amd64.deb
+./build-deb.sh                  # -> dist/goodix-27c6-5125_3.0.1-5~debian13_amd64.deb
 tests/run-offline-tests.sh      # optionnel : tests hors-ligne (sans lecteur)
 ```
 
@@ -57,10 +57,15 @@ autre architecture, lancez le build directement sur la MatePad.
 
 ## 2. Installer sur la MatePad
 
+Un paquet déjà construit pour Debian 13 amd64 est joint à chaque
+[version publiée](https://github.com/morpheus302/goodix-27c6-5125-debian/releases),
+avec l'archive complète de ses sources. GitHub remplace le `~` du nom de
+fichier par un point : adaptez le nom dans la commande ci-dessous.
+
 Copiez le `.deb` (clé USB, `scp`…), puis :
 
 ```sh
-sudo apt install ./goodix-27c6-5125_3.0.1-4~debian13_amd64.deb
+sudo apt install ./goodix-27c6-5125_3.0.1-5~debian13_amd64.deb
 sudo goodix-5125-check          # diagnostic en lecture seule, doit finir par GOODIX_CHECK=PASS
 ```
 
@@ -191,13 +196,22 @@ packaging/build_deb.py    builder Debian (réutilise production/build-public.py 
 packaging/*.in            control, postinst, postrm, drop-in systemd, goodix-5125-check
 packaging/triggers        re-vérification d'ABI à chaque mise à jour de fprintd
 packaging/patches/        correctifs appliqués au pilote amont (ordre alphabétique)
+packaging/make-source-archive.sh  archive complète des sources (ce dépôt + amont épinglé)
 tests/run-offline-tests.sh  suites de tests hors-ligne de l'amont, sur l'arbre patché
 upstream/                 sous-module sorguido/goodix-27c6-5125 @ v3.0.1
+LICENSE, LICENSES/        textes de la GPL-2.0 et de la LGPL-2.1
 ```
 
 ## Licence
 
-Les fichiers d'empaquetage sont sous GPL-2.0-or-later. La bibliothèque
-produite est une œuvre combinée sous GPL-3.0-or-later, et chaque fichier
-source garde sa propre licence (voir
-`upstream/docs/LICENSING_AND_PROVENANCE.md`).
+- Les fichiers écrits pour ce portage (scripts de build, d'empaquetage et de
+  test) sont sous GPL-2.0-or-later : voir `LICENSE`.
+- Les correctifs de `packaging/patches/` modifient des fichiers amont sous
+  LGPL-2.1-or-later et suivent cette licence : voir
+  `LICENSES/LGPL-2.1-or-later.txt`.
+- La bibliothèque du paquet `.deb` est une œuvre combinée sous
+  GPL-3.0-or-later, et chaque fichier source garde sa propre licence (voir
+  `upstream/docs/LICENSING_AND_PROVENANCE.md`). Les sources complètes de
+  chaque paquet publié sont jointes à la version correspondante ; l'archive
+  est produite par `packaging/make-source-archive.sh` et se construit sans
+  git.

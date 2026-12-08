@@ -12,4 +12,5 @@ Comment: The Goodix-enabled libfprint is conveyed as a combined work under
  pairing-provision code is GPL-2.0-or-later, OpenSSL is Apache-2.0. See
  LICENSING_AND_PROVENANCE.md, ChicagoHS-NOTICES.txt and the licenses/
  directory next to this file. source-files.sha256 lists the exact sources.
- The Debian packaging scripts are GPL-2.0-or-later.
+ The Debian packaging scripts are GPL-2.0-or-later. The patches in patches/
+ modify LGPL-2.1-or-later files of the Goodix driver and carry that license.

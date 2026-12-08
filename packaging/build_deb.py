@@ -30,7 +30,7 @@ ROOT = HERE.parent
 UPSTREAM = ROOT / 'upstream'
 PATCHES = HERE / 'patches'
 PACKAGE = 'goodix-27c6-5125'
-DEBIAN_REVISION = '4'
+DEBIAN_REVISION = '5'
 FPRINTD = Path('/usr/libexec/fprintd')
 STATE_DIR = '/var/lib/fprint/goodix-5125-state-v2'
 DROPIN_NAME = '90-goodix-27c6-5125.conf'
@@ -105,6 +105,17 @@ def prepare_source(destination):
     return applied
 
 
+def upstream_commit():
+    """Commit of upstream/: the submodule's, or the one a source archive records."""
+    if (UPSTREAM / '.git').exists():
+        return run('git', '-C', UPSTREAM, 'rev-parse', 'HEAD')
+    recorded = ROOT / 'UPSTREAM_COMMIT'
+    require(recorded.is_file(), 'upstream/ n\'est ni un sous-module git ni une archive de sources')
+    commit = recorded.read_text().strip()
+    require(re.fullmatch(r'[0-9a-f]{40}', commit) is not None, 'UPSTREAM_COMMIT invalide')
+    return commit
+
+
 def package_versions(names):
     rows = []
     for name in names:
@@ -118,7 +129,17 @@ def package_versions(names):
 def build_library(upstream, source, work):
     """Same meson configuration as upstream build_payload(), Debian libdir."""
     native = upstream.native
-    archive, native_include, native_provenance = native.build_native(source, work, run)
+    # Upstream compiles the ChicagoHS sources from the caller's directory, and
+    # the compiler records that directory in the debug information. Run those
+    # commands from the directory upstream already maps to /usr/src, so that
+    # the local build path stays out of the library.
+    native_source = (source / native.NATIVE_SOURCE).resolve()
+
+    def run_native(*args, **kwargs):
+        kwargs.setdefault('cwd', native_source)
+        return run(*args, **kwargs)
+
+    archive, native_include, native_provenance = native.build_native(source, work, run_native)
     multiarch = run('dpkg-architecture', '-qDEB_HOST_MULTIARCH')
     build = work / 'build'
     cflags = ['-DGOODIX_PRODUCTION_FPRINTD_ACTION_PROFILE',
@@ -146,6 +167,13 @@ def build_library(upstream, source, work):
     dynamic = run('readelf', '-d', library).lower()
     require(not any(n in dynamic for n in ('opencv', 'libstdc++', 'libc++')),
             'dépendance OpenCV/C++ présente')
+    # Debian port: the library is published, it must not name the build machine.
+    payload = library.read_bytes()
+    for local in {ROOT, Path.cwd(), Path.home(), Path(work), Path(work).resolve()}:
+        if len(local.parts) < 3:
+            continue  # "/" or "/root": too short to be told apart from other text
+        require(str(local).encode() not in payload,
+                f'chemin de build local présent dans la bibliothèque : {local}')
     return library, multiarch, native_provenance
 
 
@@ -246,7 +274,7 @@ def build(output_dir):
         provenance = {
             'inventory': inventory, 'source_id': sha256(inventory.encode()),
             'upstream_version': upstream_version,
-            'upstream_commit': run('git', '-C', UPSTREAM, 'rev-parse', 'HEAD'),
+            'upstream_commit': upstream_commit(),
             'debian_version': version, 'debian_patches': patches,
             'matcher': 'chicago-type24', 'native': native_provenance,
             'build_host': f'{os_release.get("PRETTY_NAME")} {arch}',
