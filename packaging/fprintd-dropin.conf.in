@@ -1,0 +1,4 @@
+# Installed by the goodix-27c6-5125 package: the stock fprintd loads the
+# Goodix-enabled libfprint. Removing the package restores the system library.
+[Service]
+Environment=LD_LIBRARY_PATH=@LIBDIR@

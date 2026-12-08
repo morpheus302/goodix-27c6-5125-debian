@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# postrm for goodix-27c6-5125 (Debian port)
+set -e
+
+STATE_DIR='@STATE_DIR@'
+
+case "$1" in
+    remove|purge|abort-install|disappear)
+        # The drop-in is gone: let the next client start fprintd with the
+        # system libfprint again.
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            systemctl stop fprintd.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+# Like upstream, never delete the host pairing state: it holds the key the
+# reader was paired with. Remove it by hand only if you know you need to.
+if [ "$1" = purge ] && [ -d "$STATE_DIR" ]; then
+    echo "goodix-27c6-5125: état d'appairage conservé dans $STATE_DIR (supprimez-le à la main si nécessaire)."
+fi
+
+exit 0

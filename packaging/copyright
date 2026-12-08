@@ -1,0 +1,15 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: goodix-27c6-5125
+Source: https://github.com/sorguido/goodix-27c6-5125
+
+Files: *
+Copyright: goodix-27c6-5125 project contributors; libfprint authors;
+ ChicagoHS (berkekbgz/libfprint-goodix-spi) authors; Rockytkg authors
+License: GPL-3.0-or-later
+Comment: The Goodix-enabled libfprint is conveyed as a combined work under
+ GPL-3.0-or-later. Licensing is per file: the libfprint base, the Goodix
+ driver and ChicagoHS are predominantly LGPL-2.1-or-later, the CONFIG90 and
+ pairing-provision code is GPL-2.0-or-later, OpenSSL is Apache-2.0. See
+ LICENSING_AND_PROVENANCE.md, ChicagoHS-NOTICES.txt and the licenses/
+ directory next to this file. source-files.sha256 lists the exact sources.
+ The Debian packaging scripts are GPL-2.0-or-later.

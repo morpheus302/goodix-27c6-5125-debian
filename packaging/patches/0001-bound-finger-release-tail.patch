@@ -1,0 +1,362 @@
+Description: Bound the finger-release tail of verify/identify captures
+ After the first image the driver arms finger-up detection (0x34) and waits
+ for IRQ 0x0200, then runs 0x20/B0/0x50/NAV.  No deadline covered these
+ phases, so when the finger-up event never arrived libfprint stayed in
+ AWAIT_FINGER_OFF forever: fprintd-enroll hung after the identify-before-enroll
+ duplicate check reported NO_MATCH, and only stopping fprintd recovered.
+ .
+ The device context now arms an 8 s watchdog on every delivered image and
+ clears it when the release tail completes or the epoch is fenced.  On expiry,
+ goodix_post_tls_lifecycle_release_timeout() fails the lifecycle closed through
+ its ordinary terminal path (G_IO_ERROR_TIMED_OUT): no retry, reopen or device
+ write.  The action ends with an error and the next one starts normally.
+ .
+ GOODIX_RELEASE journal lines (arm34 with the finger-down flags and up table,
+ ack34, irq, complete, timeout with the stuck phase) record the release tail
+ so that the missing event can be identified.
+Author: Debian port of goodix-27c6-5125
+Forwarded: no
+Last-Update: 2026-12-08
+---
+diff --git a/libfprint-driver/goodix_fpimage_device.c b/libfprint-driver/goodix_fpimage_device.c
+index 0525a6f..79c50ca 100644
+--- a/libfprint-driver/goodix_fpimage_device.c
++++ b/libfprint-driver/goodix_fpimage_device.c
+@@ -94,6 +94,8 @@ struct _GoodixDeviceContext
+   gboolean                   login_ready;
+   gboolean                   login_close_pending;
+   guint                      login_deadline;
++  guint                      release_watchdog;
++  guint64                    release_watchdog_generation;
+   gboolean                   operator_epoch;
+   GoodixPreSessionRxSyncAudit pre_session_rx_sync_audit;
+   gint64                      pre_session_rx_sync_started_us;
+@@ -238,6 +240,7 @@ static void goodix_device_context_set_state (GoodixDeviceContext *ctx, GoodixDev
+ static void login_ready (GoodixPostTlsLifecycle *lifecycle, gpointer data);
+ static gboolean login_close_idle (gpointer data);
+ static gboolean login_deadline (gpointer data);
++static void release_watchdog_arm (GoodixDeviceContext *ctx);
+ static void login_maybe_report_release (GoodixDeviceContext *ctx);
+ 
+ static gboolean
+@@ -1559,6 +1562,7 @@ goodix_device_context_free (GoodixDeviceContext              *ctx,
+                       ctx->enrollment_binding));
+ 
+   g_clear_handle_id (&ctx->login_deadline, g_source_remove);
++  g_clear_handle_id (&ctx->release_watchdog, g_source_remove);
+ #ifdef GOODIX_LIBFPRINT_CHICAGO
+   goodix_chicago_clear_binding (ctx->chicago);
+ #endif
+@@ -2172,6 +2176,7 @@ static void
+ goodix_device_context_set_terminal_fence (GoodixDeviceContext *ctx)
+ {
+   ctx->terminal_fence = TRUE;
++  g_clear_handle_id (&ctx->release_watchdog, g_source_remove);
+   goodix_enrollment_fpi_usb_binding_cancel (
+     ctx->enrollment_binding, "GoodixDeviceContext terminal fence");
+   if (ctx->secure_session != NULL &&
+@@ -2861,6 +2866,35 @@ login_close_idle (gpointer data)
+   return G_SOURCE_REMOVE;
+ }
+ 
++/* Debian port: bounded finger-release tail.  Without it, a finger-up event
++ * that never arrives leaves libfprint in AWAIT_FINGER_OFF forever, so the
++ * fprintd action (and the identify-before-enroll duplicate check) hangs.  On
++ * expiry the lifecycle fails closed through its ordinary terminal path. */
++static gboolean
++release_watchdog_expired (gpointer data)
++{
++  GoodixDeviceContext *ctx = data;
++
++  ctx->release_watchdog = 0;
++  if (ctx->terminal_fence || ctx->generation == 0 ||
++      ctx->generation != ctx->release_watchdog_generation ||
++      ctx->post_tls_lifecycle == NULL)
++    return G_SOURCE_REMOVE;
++  (void) goodix_post_tls_lifecycle_release_timeout (ctx->post_tls_lifecycle);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++release_watchdog_arm (GoodixDeviceContext *ctx)
++{
++  g_clear_handle_id (&ctx->release_watchdog, g_source_remove);
++  if (ctx->terminal_fence || ctx->generation == 0)
++    return;
++  ctx->release_watchdog_generation = ctx->generation;
++  ctx->release_watchdog = g_timeout_add_seconds (
++    GOODIX_POST_TLS_RELEASE_DEADLINE_SECONDS, release_watchdog_expired, ctx);
++}
++
+ static gboolean
+ login_deadline (gpointer data)
+ {
+@@ -3340,6 +3374,7 @@ context_post_tls_image (GoodixPostTlsLifecycle *lifecycle,
+ 
+   (void) lifecycle;
+   (void) acquisition_index;
++  release_watchdog_arm (ctx);
+   if (ctx->operator_epoch)
+     {
+       GoodixFpImagePipeline *pipeline = NULL;
+@@ -3428,6 +3463,7 @@ context_post_tls_release_tail (GoodixPostTlsLifecycle *lifecycle,
+   GoodixDeviceContext *ctx = user_data;
+ 
+   (void) lifecycle;
++  g_clear_handle_id (&ctx->release_watchdog, g_source_remove);
+   ctx->fresh_down_table = TRUE;
+   if (ctx->operator_epoch)
+     ctx->release_tail_complete = TRUE;
+diff --git a/libfprint-driver/goodix_post_tls_lifecycle.c b/libfprint-driver/goodix_post_tls_lifecycle.c
+index f842e9c..fdc72b5 100644
+--- a/libfprint-driver/goodix_post_tls_lifecycle.c
++++ b/libfprint-driver/goodix_post_tls_lifecycle.c
+@@ -56,6 +56,8 @@ struct _GoodixPostTlsLifecycle
+   guint8 current_fdt_table[GOODIX_POST_TLS_FDT_TABLE_LENGTH];
+   guint8 learned_fdt_table[GOODIX_POST_TLS_FDT_TABLE_LENGTH];
+   guint8 first_up_table[GOODIX_POST_TLS_FDT_TABLE_LENGTH];
++  guint16 first_down_flags;
++  gint64 release_started_us;
+   guint8 fresh_down_table[GOODIX_POST_TLS_FDT_TABLE_LENGTH];
+   guint16 fdt_raw[GOODIX_POST_TLS_FDT_SAMPLE_LIMIT][GOODIX_FDT_CHANNEL_COUNT];
+   guint fdt_raw_count;
+@@ -437,6 +439,20 @@ expected_a0_event (GoodixPostTlsPhase phase,
+     }
+ }
+ 
++/* Diagnostics for the finger-release tail; never affects acceptance. */
++static guint
++release_elapsed_ms (const GoodixPostTlsLifecycle *lifecycle)
++{
++  gint64 elapsed;
++
++  if (lifecycle->release_started_us <= 0)
++    return 0u;
++  elapsed = (g_get_monotonic_time () - lifecycle->release_started_us) / 1000;
++  if (elapsed <= 0)
++    return 0u;
++  return elapsed > (gint64) G_MAXUINT ? G_MAXUINT : (guint) elapsed;
++}
++
+ static void
+ submit_or_fail (GoodixPostTlsLifecycle *lifecycle,
+                 gboolean                submitted,
+@@ -888,6 +904,7 @@ goodix_post_tls_lifecycle_handle_a0 (GoodixPostTlsLifecycle *lifecycle,
+           if (!goodix_fdt_derive_up_table (
+                 raw, flags, 0x1du, lifecycle->first_up_table))
+             goto unexpected;
++          lifecycle->first_down_flags = flags;
+           lifecycle->first_contact_irq80_count = 0u;
+           if (lifecycle->audit != NULL)
+             lifecycle->audit->first_irq0002_count++;
+@@ -924,8 +941,15 @@ goodix_post_tls_lifecycle_handle_a0 (GoodixPostTlsLifecycle *lifecycle,
+       if (!accept_ack (lifecycle, &message))
+         goto unexpected;
+       lifecycle->phase = GOODIX_POST_TLS_PHASE_RELEASE_IRQ200;
++      g_message ("GOODIX_RELEASE event=ack34 elapsed_ms=%u",
++                 release_elapsed_ms (lifecycle));
+       break;
+     case GOODIX_POST_TLS_PHASE_RELEASE_IRQ200:
++      if (message.control == 0x34 &&
++          event_fields (&message, &irq, &flags, &raw))
++        g_message ("GOODIX_RELEASE event=irq irq=0x%04x flags=0x%04x "
++                   "elapsed_ms=%u", irq, flags,
++                   release_elapsed_ms (lifecycle));
+       if (message.control != 0x34 ||
+           !event_fields (&message, &irq, &flags, &raw) ||
+           irq != 0x0200 ||
+@@ -958,6 +982,9 @@ goodix_post_tls_lifecycle_handle_a0 (GoodixPostTlsLifecycle *lifecycle,
+     case GOODIX_POST_TLS_PHASE_RELEASE_NAV:
+       if (message.control != 0x50 || length != 2409u)
+         goto unexpected;
++      g_message ("GOODIX_RELEASE event=complete elapsed_ms=%u",
++                 release_elapsed_ms (lifecycle));
++      lifecycle->release_started_us = 0;
+       lifecycle->phase =
+         lifecycle->material.capture_profile ==
+           GOODIX_POST_TLS_CAPTURE_PROFILE_SINGLE_ACQUISITION ?
+@@ -1151,6 +1178,16 @@ goodix_post_tls_lifecycle_handle_plaintext (GoodixPostTlsLifecycle *lifecycle,
+           lifecycle->audit->release_0x34_count++;
+         }
+       memcpy (body34 + 2, lifecycle->first_up_table, 12);
++      {
++        gchar up_hex[2u * 12u + 1u];
++
++        for (guint i = 0u; i < 12u; i++)
++          g_snprintf (up_hex + 2u * i, 3u, "%02x",
++                      lifecycle->first_up_table[i]);
++        g_message ("GOODIX_RELEASE event=arm34 down_flags=0x%04x up_table=%s",
++                   lifecycle->first_down_flags, up_hex);
++      }
++      lifecycle->release_started_us = g_get_monotonic_time ();
+       submit_or_fail (lifecycle,
+                       submit_command (lifecycle, 0x34, body34, sizeof body34,
+                                       GOODIX_POST_TLS_PHASE_RELEASE_34,
+@@ -1216,6 +1253,37 @@ goodix_post_tls_lifecycle_timeout (GoodixPostTlsLifecycle *lifecycle)
+     "post-TLS FDT initialization deadline expired"));
+ }
+ 
++gboolean
++goodix_post_tls_lifecycle_in_release (const GoodixPostTlsLifecycle *lifecycle)
++{
++  return lifecycle != NULL &&
++         lifecycle->phase >= GOODIX_POST_TLS_PHASE_RELEASE_34 &&
++         lifecycle->phase <= GOODIX_POST_TLS_PHASE_RELEASE_NAV;
++}
++
++gboolean
++goodix_post_tls_lifecycle_release_timeout (GoodixPostTlsLifecycle *lifecycle)
++{
++  GoodixPostTlsPhase phase;
++
++  if (!goodix_post_tls_lifecycle_in_release (lifecycle))
++    return FALSE;
++  phase = lifecycle->phase;
++  if (lifecycle->audit != NULL)
++    lifecycle->audit->release_timeout_count++;
++  g_message ("GOODIX_RELEASE event=timeout phase=%s elapsed_ms=%u "
++             "out_pending=%u down_flags=0x%04x",
++             goodix_post_tls_phase_name (phase),
++             release_elapsed_ms (lifecycle),
++             (guint) lifecycle->out_pending, lifecycle->first_down_flags);
++  lifecycle_fail (lifecycle, g_error_new (
++    G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
++    "Goodix finger release was not observed (phase %s); "
++    "lift the finger and try again",
++    goodix_post_tls_phase_name (phase)));
++  return TRUE;
++}
++
+ const gchar *
+ goodix_post_tls_phase_name (GoodixPostTlsPhase phase)
+ {
+diff --git a/libfprint-driver/goodix_post_tls_lifecycle.h b/libfprint-driver/goodix_post_tls_lifecycle.h
+index ad985ae..d607c2e 100644
+--- a/libfprint-driver/goodix_post_tls_lifecycle.h
++++ b/libfprint-driver/goodix_post_tls_lifecycle.h
+@@ -114,6 +114,7 @@ typedef struct
+   guint fdt_sample_limit;
+   guint fdt_retry_limit;
+   guint fdt_initialization_timeout_count;
++  guint release_timeout_count;
+   guint release_tail_complete_count;
+   guint single_acquisition_terminal_count;
+   guint first_arm_handoff_count;
+@@ -186,6 +187,15 @@ void goodix_post_tls_lifecycle_cancel (GoodixPostTlsLifecycle *lifecycle,
+                                        const gchar *reason);
+ /* Explicit host deadline event.  It never retries or reopens the device. */
+ void goodix_post_tls_lifecycle_timeout (GoodixPostTlsLifecycle *lifecycle);
++/* Bounded wait for the finger-release tail (0x34 ACK, IRQ 0x0200, 0x20,
++ * B0, 0x50, NAV).  A missing finger-up event would otherwise leave the
++ * libfprint action waiting forever.  The host deadline fails closed; it never
++ * retries, reopens or writes to the device. */
++#define GOODIX_POST_TLS_RELEASE_DEADLINE_SECONDS 8u
++gboolean goodix_post_tls_lifecycle_in_release (
++  const GoodixPostTlsLifecycle *lifecycle);
++gboolean goodix_post_tls_lifecycle_release_timeout (
++  GoodixPostTlsLifecycle *lifecycle);
+ const gchar *goodix_post_tls_phase_name (GoodixPostTlsPhase phase);
+ GoodixPostTlsPhase goodix_post_tls_lifecycle_get_phase (
+   const GoodixPostTlsLifecycle *lifecycle);
+diff --git a/libfprint-driver/tests/test_goodix_post_tls_lifecycle.c b/libfprint-driver/tests/test_goodix_post_tls_lifecycle.c
+index f44c06e..d43908b 100644
+--- a/libfprint-driver/tests/test_goodix_post_tls_lifecycle.c
++++ b/libfprint-driver/tests/test_goodix_post_tls_lifecycle.c
+@@ -34,6 +34,7 @@ typedef struct
+   gboolean stop_before_finger;
+   gboolean stop_before_second_finger;
+   gboolean stop_before_first_arm_ack;
++  gboolean stop_before_release;
+   const guint16 *baseline_flag_sequence;
+   guint64 generation;
+   uint16_t expected[GOODIX_CANONICAL_IMAGE_SAMPLE_COUNT];
+@@ -637,6 +638,8 @@ run_full_trace (Fixture *fixture,
+   g_clear_pointer (&ack, g_bytes_unref);
+   ack = build_ack (0x34);
+   feed_frame (fixture, ack, fragmentation);
++  if (fixture->stop_before_release)
++    return;
+   g_clear_pointer (&event, g_bytes_unref);
+   event = build_event (0x34, 0x0200, 0x0000, 0x0120);
+   feed_frame (fixture, event, fragmentation);
+@@ -864,6 +867,69 @@ test_zero_seed_timeout_fails_cleanly (void)
+   fixture_free (fixture);
+ }
+ 
++/* Debian port: a finger-up IRQ 0x0200 that never arrives must not leave the
++ * single-acquisition action waiting forever. */
++static void
++test_release_timeout_fails_cleanly (void)
++{
++  Fixture *fixture = fixture_new_for_profile (
++    GOODIX_POST_TLS_CAPTURE_PROFILE_SINGLE_ACQUISITION);
++  const GError *error;
++
++  g_assert_false (goodix_post_tls_lifecycle_in_release (fixture->lifecycle));
++  g_assert_false (goodix_post_tls_lifecycle_release_timeout (
++    fixture->lifecycle));
++  g_assert_cmpuint (fixture->terminal_count, ==, 0u);
++
++  fixture->stop_before_release = TRUE;
++  run_full_trace (fixture, 1u);
++  g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (fixture->lifecycle),
++                   ==, GOODIX_POST_TLS_PHASE_RELEASE_IRQ200);
++  g_assert_true (goodix_post_tls_lifecycle_in_release (fixture->lifecycle));
++  g_assert_cmpuint (fixture->image_count, ==, 1u);
++  g_assert_cmpuint (fixture->release_tail_count, ==, 0u);
++
++  g_assert_true (goodix_post_tls_lifecycle_release_timeout (
++    fixture->lifecycle));
++  error = goodix_post_tls_lifecycle_get_error (fixture->lifecycle);
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
++  g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (fixture->lifecycle),
++                   ==, GOODIX_POST_TLS_PHASE_TERMINAL);
++  g_assert_cmpuint (fixture->terminal_count, ==, 1u);
++  g_assert_cmpuint (fixture->audit.release_timeout_count, ==, 1u);
++  g_assert_cmpuint (fixture->release_tail_count, ==, 0u);
++  g_assert_cmpuint (fixture->finger_up_count, ==, 0u);
++  g_assert_cmpuint (fixture->audit.retry_count, ==, 0u);
++  g_assert_cmpuint (fixture->audit.persistent_device_write_count, ==, 0u);
++  g_assert_true (goodix_fpi_usb_backend_is_drained (fixture->backend));
++
++  /* A late or repeated deadline is inert. */
++  g_assert_false (goodix_post_tls_lifecycle_release_timeout (
++    fixture->lifecycle));
++  g_assert_cmpuint (fixture->terminal_count, ==, 1u);
++  g_assert_cmpuint (fixture->audit.release_timeout_count, ==, 1u);
++  fixture_free (fixture);
++}
++
++static void
++test_release_timeout_inert_after_release (void)
++{
++  Fixture *fixture = fixture_new_for_profile (
++    GOODIX_POST_TLS_CAPTURE_PROFILE_SINGLE_ACQUISITION);
++
++  run_full_trace (fixture, 1u);
++  g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (fixture->lifecycle),
++                   ==, GOODIX_POST_TLS_PHASE_STOP);
++  g_assert_false (goodix_post_tls_lifecycle_in_release (fixture->lifecycle));
++  g_assert_false (goodix_post_tls_lifecycle_release_timeout (
++    fixture->lifecycle));
++  g_assert_null (goodix_post_tls_lifecycle_get_error (fixture->lifecycle));
++  g_assert_cmpuint (fixture->terminal_count, ==, 0u);
++  g_assert_cmpuint (fixture->audit.release_timeout_count, ==, 0u);
++  g_assert_cmpuint (fixture->release_tail_count, ==, 1u);
++  fixture_free (fixture);
++}
++
+ static void
+ test_zero_seed_reserved_duplicate_and_malformed_fail (void)
+ {
+@@ -2158,6 +2224,10 @@ main (int argc, char **argv)
+                    test_fdt_delta_outside_threshold_terminal);
+   g_test_add_func ("/p3/zero-seed-learns-minimal-fdt",
+                    test_zero_seed_learns_minimal_fdt);
++  g_test_add_func ("/debian/release-timeout-fails-cleanly",
++                   test_release_timeout_fails_cleanly);
++  g_test_add_func ("/debian/release-timeout-inert-after-release",
++                   test_release_timeout_inert_after_release);
+   g_test_add_func ("/p3/zero-seed-timeout-fails-cleanly",
+                    test_zero_seed_timeout_fails_cleanly);
+   g_test_add_func ("/p3/zero-seed-reserved-duplicate-malformed-fail",

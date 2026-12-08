@@ -1,0 +1,133 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# goodix-5125-check: read-only diagnostic of the Goodix 27c6:5125 Debian port.
+# It never talks to the reader and changes nothing. Run it with sudo for the
+# checks that need root (pairing state, loaded library, journal).
+set -u
+
+LIBDIR='@LIBDIR@'
+STATE_DIR='@STATE_DIR@'
+DROPIN='@DROPIN@'
+FPRINTD=/usr/libexec/fprintd
+failures=0
+
+ok()   { printf '[ OK ] %s\n' "$*"; }
+bad()  { printf '[ !! ] %s\n' "$*"; failures=$((failures + 1)); }
+info() { printf '[ -- ] %s\n' "$*"; }
+
+[ "$(id -u)" -eq 0 ] || info "lancé sans root : certaines vérifications sont limitées (relancer avec sudo)"
+
+# 1. Reader on the USB bus
+reader=""
+for dev in /sys/bus/usb/devices/*; do
+    [ -r "$dev/idVendor" ] || continue
+    if [ "$(cat "$dev/idVendor")" = 27c6 ] && [ "$(cat "$dev/idProduct")" = 5125 ]; then
+        reader=$dev
+    fi
+done
+if [ -n "$reader" ]; then
+    ok "lecteur 27c6:5125 présent ($(basename "$reader"), $(cat "$reader/product" 2>/dev/null || echo 'nom inconnu'))"
+else
+    bad "lecteur 27c6:5125 absent du bus USB (lsusb -d 27c6: ; vérifier le BIOS)"
+    other=$(grep -l '^27c6$' /sys/bus/usb/devices/*/idVendor 2>/dev/null | head -n 1)
+    [ -n "$other" ] && info "autre lecteur Goodix trouvé : 27c6:$(cat "$(dirname "$other")/idProduct") (non pris en charge par ce pilote)"
+fi
+
+# 2. Private library and ABI against the installed fprintd
+if [ -f "$LIBDIR/libfprint-2.so.2.0.0" ]; then
+    ok "libfprint Goodix installée dans $LIBDIR"
+else
+    bad "libfprint Goodix absente de $LIBDIR (paquet goodix-27c6-5125 installé ?)"
+fi
+if [ -x "$FPRINTD" ]; then
+    out=$(LD_LIBRARY_PATH="$LIBDIR" ldd -r "$FPRINTD" 2>&1) || true
+    case "$out" in
+        *"undefined symbol"*|*"not found"*) bad "ABI : fprintd ne résout pas tous ses symboles avec la libfprint Goodix (reconstruire le paquet)";;
+        *"$LIBDIR/libfprint-2.so.2"*) ok "ABI : $FPRINTD résout la libfprint Goodix sans symbole manquant";;
+        *) bad "ABI : $FPRINTD ne charge pas la libfprint de $LIBDIR";;
+    esac
+else
+    bad "$FPRINTD absent (sudo apt install fprintd)"
+fi
+
+# 3. systemd drop-in effectively applied to fprintd.service
+if [ -f "$DROPIN" ]; then
+    environment=$(systemctl show fprintd.service -p Environment --value 2>/dev/null)
+    case " $environment " in
+        *" LD_LIBRARY_PATH=$LIBDIR "*) ok "fprintd.service reçoit LD_LIBRARY_PATH=$LIBDIR";;
+        *) bad "le drop-in n'est pas appliqué (sudo systemctl daemon-reload) ; Environment=$environment";;
+    esac
+    case " $environment " in
+        *" LD_PRELOAD="*) bad "une autre surcharge de fprintd définit LD_PRELOAD";;
+    esac
+    others=$(systemctl show fprintd.service -p DropInPaths --value 2>/dev/null | tr ' ' '\n' | grep -v "^$DROPIN\$" | grep -v '^$' || true)
+    [ -n "$others" ] && info "autres surcharges de fprintd.service : $(echo "$others" | tr '\n' ' ')"
+else
+    bad "drop-in systemd absent : $DROPIN"
+fi
+
+# 4. Library actually loaded by a running fprintd
+pid=$(systemctl show fprintd.service -p MainPID --value 2>/dev/null || echo 0)
+if [ -n "$pid" ] && [ "$pid" != 0 ]; then
+    # /proc/PID/maps of a root daemon looks readable (mode 0444) but the read
+    # itself is refused to other users: only root can check it, and a grep
+    # error (status 2) must not be mistaken for "not loaded".
+    if [ "$(id -u)" -ne 0 ]; then
+        info "fprintd tourne (pid $pid) ; relancer avec sudo pour vérifier la bibliothèque chargée"
+    else
+        grep -q -- "$LIBDIR/libfprint-2.so" "/proc/$pid/maps" 2>/dev/null
+        case $? in
+            0) ok "fprintd (pid $pid) utilise la libfprint Goodix";;
+            1) bad "fprintd (pid $pid) utilise la libfprint système : sudo systemctl stop fprintd puis réessayer";;
+            *) info "fprintd (pid $pid) : lecture de /proc/$pid/maps impossible";;
+        esac
+    fi
+else
+    info "fprintd est arrêté (normal : il démarre à la demande, p. ex. via fprintd-list \$USER)"
+fi
+
+# 5. Host pairing state directory
+if [ "$(id -u)" -eq 0 ]; then
+    if [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ]; then
+        mode=$(stat -c '%U:%G %a' "$STATE_DIR")
+        if [ "$mode" = "root:root 700" ]; then
+            count=$(find "$STATE_DIR" -mindepth 1 -maxdepth 1 | wc -l)
+            if [ "$count" -eq 0 ]; then
+                ok "état d'appairage prêt ($STATE_DIR, vide : l'appairage se fera au premier usage)"
+            else
+                ok "état d'appairage présent ($STATE_DIR, $count fichier(s))"
+            fi
+        else
+            bad "$STATE_DIR doit être root:root 700 (actuellement $mode)"
+        fi
+    else
+        bad "$STATE_DIR absent ou invalide (réinstaller le paquet)"
+    fi
+else
+    info "état d'appairage : vérification réservée à root"
+fi
+
+# 6. PAM integration (Debian's libpam-fprintd profile)
+if grep -qs pam_fprintd /etc/pam.d/common-auth; then
+    ok "PAM : pam_fprintd actif (connexion, sudo, polkit, verrouillage)"
+elif [ -f /usr/share/pam-configs/fprintd ]; then
+    info "PAM : empreinte non activée pour l'authentification (sudo pam-auth-update --enable fprintd)"
+else
+    info "PAM : libpam-fprintd non installé (sudo apt install libpam-fprintd)"
+fi
+
+# 7. Recent driver messages
+if command -v journalctl >/dev/null 2>&1; then
+    log=$(journalctl -u fprintd.service -b --no-pager -o cat -n 400 2>/dev/null | grep -E 'GOODIX_|goodix|27c6|libfprint' | tail -n 15)
+    if [ -n "$log" ]; then
+        info "dernières lignes fprintd/goodix de ce démarrage :"
+        printf '%s\n' "$log" | sed 's/^/        /'
+    fi
+fi
+
+if [ "$failures" -eq 0 ]; then
+    echo "GOODIX_CHECK=PASS"
+else
+    echo "GOODIX_CHECK=FAIL problemes=$failures"
+    exit 1
+fi

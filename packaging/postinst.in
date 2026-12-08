@@ -1,0 +1,73 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# postinst for goodix-27c6-5125 (Debian port)
+set -e
+
+LIBDIR='@LIBDIR@'
+STATE_DIR='@STATE_DIR@'
+
+warn() { echo "goodix-27c6-5125: $*" >&2; }
+
+# The driver refuses to run unless its host pairing state directory is a real
+# directory owned by root:root with mode exactly 0700. It is never deleted.
+ensure_state_dir() {
+    parent=$(dirname "$STATE_DIR")
+    [ -e "$parent" ] || install -d -m 0700 -o root -g root "$parent"
+    if [ -L "$STATE_DIR" ] || { [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; }; then
+        warn "$STATE_DIR n'est pas un vrai répertoire : laissé intact, le lecteur restera inactif."
+        return 0
+    fi
+    if [ ! -e "$STATE_DIR" ]; then
+        install -d -m 0700 -o root -g root "$STATE_DIR"
+    elif [ "$(stat -c '%u:%g:%a' "$STATE_DIR")" != "0:0:700" ]; then
+        chown root:root "$STATE_DIR"
+        chmod 0700 "$STATE_DIR"
+    fi
+}
+
+# Same check as upstream verify_runtime_abi(): the stock daemon must resolve
+# every libfprint symbol it needs from the private library.
+check_abi() {
+    [ -x /usr/libexec/fprintd ] || return 0
+    out=$(LD_LIBRARY_PATH="$LIBDIR" ldd -r /usr/libexec/fprintd 2>&1) || true
+    case "$out" in
+        *"$LIBDIR/libfprint-2.so.2"*) ;;
+        *) warn "fprintd ne charge pas la libfprint Goodix de $LIBDIR."; return 0 ;;
+    esac
+    case "$out" in
+        *"undefined symbol"*|*"not found"*)
+            warn "ABI incompatible entre /usr/libexec/fprintd et $LIBDIR/libfprint-2.so.2 :"
+            printf '%s\n' "$out" | grep -E "undefined symbol|not found" >&2 || true
+            warn "reconstruisez ce paquet contre la version de fprintd installée." ;;
+    esac
+}
+
+# fprintd is D-Bus activated: once stopped, the next client starts it again
+# with the current drop-in environment.
+restart_fprintd() {
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        systemctl stop fprintd.service >/dev/null 2>&1 || true
+    fi
+}
+
+case "$1" in
+    configure)
+        ensure_state_dir
+        check_abi
+        restart_fprintd
+        if ! grep -qs pam_fprintd /etc/pam.d/common-auth; then
+            echo "goodix-27c6-5125: pour l'empreinte à la connexion, sudo et le verrouillage d'écran :"
+            echo "    sudo pam-auth-update --enable fprintd"
+        fi
+        echo "goodix-27c6-5125: enrôler un doigt : fprintd-enroll   diagnostic : sudo goodix-5125-check"
+        ;;
+    triggered)
+        check_abi
+        restart_fprintd
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,1908 @@
+Description: Probe the touch state when the finger-up event does not arrive
+ The sensor reports finger-up (IRQ 0x0200) only if the finger leaves after
+ the 0x34 arm.  With quick taps the finger can be gone before the arm is
+ acknowledged, and nothing is ever reported.  Measured on a Huawei NBD-WXX9
+ (time since finger-down to the 0x34 ACK / to IRQ 0x0200): 116/420 ms,
+ 237/301 ms, 241/241 ms, then 218 ms/never, ending in the contact timeout
+ with the graph waiting for IRQ0200.  The verify/identify release tail has
+ the same wait after the image callback.
+ .
+ While that event is awaited, the device context now asks the active engine
+ every 400 ms to read the touch state with the FDT scan the protocol already
+ uses in that position: 0x36 with the base table (the stage's own auxiliary
+ scan during enrollment, the table of the finger-down arm in the post-TLS
+ lifecycle), answered by an ACK and an IRQ 0x0100 sample.
+  - No touch channel: the finger is up.  The engine takes its ordinary
+    finger-up transition with the sample as the next base table, the
+    derivation zero-mask recovery already uses for such a sample.
+  - Touch channels: nothing changes; the wait and the probing go on.
+  - A genuine IRQ 0x0200 is honoured at any time, including while a probe is
+    in flight (its ACK and sample are consumed first).  One late IRQ 0x0200
+    after a probe-detected release is dropped; a second one, or any other
+    frame, fails closed as before.
+ Enrollment probes from the second contact on: the first contact has no
+ previous base table and arms 0x34 before any image processing.  The 8 s
+ watchdogs of the previous patches stay as the outer bound, and at most 32
+ probes are sent per wait.
+ .
+ Journal: GOODIX_ENROLL_STEP step=PROBE_36, PROBE_STILL_DOWN,
+ PROBE_INCONCLUSIVE, PROBE_FINGER_UP, PROBE_IRQ0200, PROBE_LATE_IRQ0200 and
+ GOODIX_RELEASE event=probe36, event=probe result=..., event=late-irq.
+Author: Debian port of goodix-27c6-5125
+Forwarded: no
+Last-Update: 2026-12-08
+---
+diff --git a/libfprint-driver/goodix_enrollment_fpi_usb_binding.c b/libfprint-driver/goodix_enrollment_fpi_usb_binding.c
+index f7c3e08..8074f1a 100644
+--- a/libfprint-driver/goodix_enrollment_fpi_usb_binding.c
++++ b/libfprint-driver/goodix_enrollment_fpi_usb_binding.c
+@@ -317,6 +317,11 @@ goodix_enrollment_fpi_usb_binding_handle_a0 (
+     return binding_fail (binding, "zero-mask stale release rejected", error);
+   if (handled)
+     return TRUE;
++  if (!goodix_enrollment_post_tls_events_consume_probe_release (
++        binding->events, frame, &handled, error))
++    return binding_fail (binding, "finger-up probe release rejected", error);
++  if (handled)
++    return TRUE;
+   if (!goodix_enrollment_outbound_transaction_handle_a0 (
+         binding->transaction, frame, error))
+     return binding_fail (binding, "enrollment inbound A0 failed", error);
+@@ -380,6 +385,35 @@ goodix_enrollment_fpi_usb_binding_request_zero_sample (
+   return submit_if_graph_ready (binding, error);
+ }
+ 
++gboolean
++goodix_enrollment_fpi_usb_binding_release_probe_due (
++  const GoodixEnrollmentFpiUsbBinding *binding)
++{
++  return binding != NULL && binding->terminal_error == NULL &&
++         !goodix_enrollment_outbound_transaction_has_pending (
++           binding->transaction) &&
++         goodix_enrollment_post_tls_events_release_probe_available (
++           binding->events);
++}
++
++gboolean
++goodix_enrollment_fpi_usb_binding_request_release_probe (
++  GoodixEnrollmentFpiUsbBinding *binding, GError **error)
++{
++  if (!goodix_enrollment_fpi_usb_binding_release_probe_due (binding))
++    return TRUE;
++  if (!goodix_enrollment_post_tls_events_request_release_probe (
++        binding->events, error))
++    return binding_fail (binding, "finger-up probe could not be prepared",
++                         error);
++  if (!submit_if_graph_ready (binding, error))
++    return FALSE;
++  if (!goodix_enrollment_outbound_transaction_has_pending (
++        binding->transaction))
++    return binding_fail (binding, "finger-up probe was not submitted", error);
++  return TRUE;
++}
++
+ gboolean
+ goodix_enrollment_fpi_usb_binding_contact_timeout (
+   GoodixEnrollmentFpiUsbBinding *binding, GError **error)
+diff --git a/libfprint-driver/goodix_enrollment_fpi_usb_binding.h b/libfprint-driver/goodix_enrollment_fpi_usb_binding.h
+index ead2a2e..5948b6b 100644
+--- a/libfprint-driver/goodix_enrollment_fpi_usb_binding.h
++++ b/libfprint-driver/goodix_enrollment_fpi_usb_binding.h
+@@ -92,6 +92,14 @@ const GoodixZeroMaskRecoveryAudit *goodix_enrollment_fpi_usb_binding_zero_audit
+ gboolean goodix_enrollment_fpi_usb_binding_request_zero_sample (
+   GoodixEnrollmentFpiUsbBinding *binding, GError **error);
+ 
++/* Debian port: finger-up probe (see goodix_enrollment_post_tls_events.h).
++ * _due() tells the owner that the graph waits for a finger-up it may probe
++ * for; _request() sends one probe, or does nothing when none is due. */
++gboolean goodix_enrollment_fpi_usb_binding_release_probe_due (
++  const GoodixEnrollmentFpiUsbBinding *binding);
++gboolean goodix_enrollment_fpi_usb_binding_request_release_probe (
++  GoodixEnrollmentFpiUsbBinding *binding, GError **error);
++
+ /* Debian port: host deadline for the current contact.  TRUE means the event
+  * graph failed closed with @error set; the owner must then fence the context,
+  * which cancels this binding and the USB backend as for any cancellation. */
+diff --git a/libfprint-driver/goodix_enrollment_lifecycle_adapter.c b/libfprint-driver/goodix_enrollment_lifecycle_adapter.c
+index e43de01..734d3fd 100644
+--- a/libfprint-driver/goodix_enrollment_lifecycle_adapter.c
++++ b/libfprint-driver/goodix_enrollment_lifecycle_adapter.c
+@@ -227,6 +227,47 @@ goodix_enrollment_lifecycle_adapter_prepare_irq80_rearm (
+   return TRUE;
+ }
+ 
++gboolean
++goodix_enrollment_lifecycle_adapter_prepare_release_probe (
++  GoodixEnrollmentLifecycleAdapter *adapter,
++  GoodixEnrollmentPreparedCommand  *prepared,
++  GError                          **error)
++{
++  GoodixEnrollmentResolvedMaterial resolved = { 0 };
++
++  if (adapter == NULL || prepared == NULL || adapter->failed ||
++      adapter->has_cached ||
++      goodix_enrollment_command_plan_get_expected_event (adapter->plan) !=
++        GOODIX_ENROLLMENT_EVENT_IRQ0200 ||
++      adapter->audit->plan.pipeline.protocol.observed_primary_stage_count < 2u)
++    return adapter_fail (adapter, GOODIX_ENROLLMENT_ADAPTER_ERROR_STATE,
++                         "finger-up probe is outside a repeated finger-up wait",
++                         error);
++  goodix_enrollment_prepared_command_clear (prepared);
++  /* Byte for byte the auxiliary scan this stage already sent. */
++  prepared->intent = (GoodixEnrollmentCommandIntent) {
++    .event = GOODIX_ENROLLMENT_EVENT_COMMAND_36,
++    .purpose = GOODIX_ENROLLMENT_COMMAND_PURPOSE_AUX_FDT_SCAN,
++    .body_class = GOODIX_ENROLLMENT_BODY_FDT_0901,
++    .stage_index =
++      adapter->audit->plan.pipeline.protocol.observed_primary_stage_count,
++    .control = 0x36,
++  };
++  if (!goodix_enrollment_fdt_state_resolve (
++        adapter->fdt, &prepared->intent, 0u, FALSE, &resolved, error))
++    return adapter_fail (adapter, GOODIX_ENROLLMENT_ADAPTER_ERROR_PROTOCOL,
++                         "finger-up probe has no base table", error);
++  if (!goodix_enrollment_command_body_build (
++        &prepared->intent, &resolved.material, &prepared->body, NULL, error))
++    {
++      goodix_enrollment_resolved_material_clear (&resolved);
++      return adapter_fail (adapter, GOODIX_ENROLLMENT_ADAPTER_ERROR_PROTOCOL,
++                           "finger-up probe body construction failed", error);
++    }
++  goodix_enrollment_resolved_material_clear (&resolved);
++  return TRUE;
++}
++
+ gboolean
+ goodix_enrollment_lifecycle_adapter_prepare (
+   GoodixEnrollmentLifecycleAdapter *adapter,
+diff --git a/libfprint-driver/goodix_enrollment_lifecycle_adapter.h b/libfprint-driver/goodix_enrollment_lifecycle_adapter.h
+index 4f9b367..aee4be9 100644
+--- a/libfprint-driver/goodix_enrollment_lifecycle_adapter.h
++++ b/libfprint-driver/goodix_enrollment_lifecycle_adapter.h
+@@ -90,6 +90,15 @@ GoodixEnrollmentEvent goodix_enrollment_lifecycle_adapter_get_expected_event (
+ void goodix_enrollment_prepared_command_clear (
+   GoodixEnrollmentPreparedCommand *prepared);
+ 
++/* Debian port: finger-up probe.  While the graph waits for IRQ 0x0200, the
++ * current stage's auxiliary FDT scan (0x36 with the previous stage's base
++ * table) can be sent again to read the touch state.  It does not advance the
++ * graph and is only valid from the second contact on. */
++gboolean goodix_enrollment_lifecycle_adapter_prepare_release_probe (
++  GoodixEnrollmentLifecycleAdapter *adapter,
++  GoodixEnrollmentPreparedCommand  *prepared,
++  GError                          **error);
++
+ G_END_DECLS
+ 
+ #endif
+diff --git a/libfprint-driver/goodix_enrollment_post_tls_events.c b/libfprint-driver/goodix_enrollment_post_tls_events.c
+index a6fe3f9..5817a98 100644
+--- a/libfprint-driver/goodix_enrollment_post_tls_events.c
++++ b/libfprint-driver/goodix_enrollment_post_tls_events.c
+@@ -39,6 +39,15 @@ struct _GoodixEnrollmentPostTlsEvents
+   GoodixEnrollmentPreparedCommand irq80_rearm;
+   /* Diagnostics only: start of the current contact (accepted IRQ2). */
+   gint64 contact_started_us;
++  /* Debian port: finger-up probe.  The enrollment graph stays at IRQ0200
++   * throughout; NONE, COMMAND_36, ACK_36 or IRQ0100. */
++  GoodixEnrollmentEvent probe_event;
++  GoodixEnrollmentPreparedCommand probe;
++  guint probe_count;
++  gboolean probe_release_seen;
++  guint8 probe_release_raw[GOODIX_ENROLLMENT_FDT_TABLE_LENGTH];
++  gboolean probe_stale_window_open;
++  gboolean probe_late_seen;
+ };
+ 
+ static void
+@@ -75,6 +84,9 @@ events_fail (GoodixEnrollmentPostTlsEvents *events,
+       events->failed = TRUE;
+       events->irq80_rearm_event = GOODIX_ENROLLMENT_EVENT_NONE;
+       goodix_enrollment_prepared_command_clear (&events->irq80_rearm);
++      events->probe_event = GOODIX_ENROLLMENT_EVENT_NONE;
++      goodix_enrollment_prepared_command_clear (&events->probe);
++      events->probe_stale_window_open = FALSE;
+       goodix_enrollment_post_tls_events_close_zero_window (events);
+       events->audit->failed = TRUE;
+       /* A valid unusable contact is not protocol corruption. Keep the
+@@ -143,6 +155,8 @@ goodix_enrollment_post_tls_events_free (GoodixEnrollmentPostTlsEvents *events)
+                events->zero.rearm32_count);
+   clear_pending (events->b0_pending);
+   goodix_enrollment_prepared_command_clear (&events->irq80_rearm);
++  goodix_enrollment_prepared_command_clear (&events->probe);
++  memset (events->probe_release_raw, 0, sizeof events->probe_release_raw);
+   g_byte_array_unref (events->b0_pending);
+   goodix_enrollment_lifecycle_adapter_free (events->lifecycle);
+   g_free (events);
+@@ -384,6 +398,189 @@ goodix_enrollment_post_tls_events_consume_stale_release (
+   return TRUE;
+ }
+ 
++/* --- Debian port: finger-up probe --------------------------------------- */
++
++/* What the graph itself accepts as IRQ0200: no touch channel and a raw
++ * sample that yields a base table. */
++static gboolean
++release_frame_valid (const GoodixA0Message *message,
++                     const guint8         **raw)
++{
++  guint8 scratch[GOODIX_ENROLLMENT_FDT_TABLE_LENGTH];
++  guint16 flags = 0u;
++  gboolean valid;
++
++  valid = parse_irq (message, 0x34, 0x0200, GOODIX_FDT_FLAGS_FINGER_UP,
++                     &flags, raw) &&
++          goodix_fdt_derive_down_table (*raw, flags, scratch);
++  memset (scratch, 0, sizeof scratch);
++  return valid;
++}
++
++gboolean
++goodix_enrollment_post_tls_events_release_probe_available (
++  const GoodixEnrollmentPostTlsEvents *events)
++{
++  return events != NULL && !events->failed && events->b0_pending->len == 0u &&
++         events->probe_event == GOODIX_ENROLLMENT_EVENT_NONE &&
++         events->irq80_rearm_event == GOODIX_ENROLLMENT_EVENT_NONE &&
++         events->probe_count < GOODIX_ENROLLMENT_RELEASE_PROBE_LIMIT &&
++         goodix_enrollment_lifecycle_adapter_get_expected_event (
++           events->lifecycle) == GOODIX_ENROLLMENT_EVENT_IRQ0200 &&
++         events->audit->lifecycle.plan.pipeline.protocol.observed_primary_stage_count >= 2u;
++}
++
++gboolean
++goodix_enrollment_post_tls_events_request_release_probe (
++  GoodixEnrollmentPostTlsEvents *events, GError **error)
++{
++  if (!goodix_enrollment_post_tls_events_release_probe_available (events))
++    return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_STATE,
++                        "finger-up probe is outside a finger-up wait", error);
++  if (!goodix_enrollment_lifecycle_adapter_prepare_release_probe (
++        events->lifecycle, &events->probe, error))
++    return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_EVENT,
++                        "finger-up probe preparation failed", error);
++  events->probe_event = GOODIX_ENROLLMENT_EVENT_COMMAND_36;
++  events->probe_release_seen = FALSE;
++  events->probe_count++;
++  return TRUE;
++}
++
++gboolean
++goodix_enrollment_post_tls_events_consume_probe_release (
++  GoodixEnrollmentPostTlsEvents *events, GBytes *frame,
++  gboolean *handled, GError **error)
++{
++  GoodixA0Message message = { 0 };
++  gsize length;
++  const guint8 *wire = frame != NULL ? g_bytes_get_data (frame, &length) : NULL;
++  const guint8 *raw = NULL;
++  gboolean in_flight;
++  gboolean valid;
++
++  *handled = FALSE;
++  if (events == NULL || events->failed || wire == NULL || length < 5u ||
++      wire[4] != 0x34)
++    return TRUE;
++  in_flight = events->probe_event != GOODIX_ENROLLMENT_EVENT_NONE;
++  if (!in_flight && !events->probe_stale_window_open)
++    return TRUE;
++  *handled = TRUE;
++  if (!goodix_a0_parse_frame (frame, 0x34, &message, error))
++    return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_FRAME,
++                        "malformed release around a finger-up probe", error);
++  valid = release_frame_valid (&message, &raw);
++  if (valid && in_flight && !events->probe_release_seen)
++    {
++      memcpy (events->probe_release_raw, raw,
++              sizeof events->probe_release_raw);
++      events->probe_release_seen = TRUE;
++    }
++  else if (valid && !in_flight && !events->probe_late_seen)
++    events->probe_late_seen = TRUE;
++  else
++    valid = FALSE;
++  goodix_a0_message_clear (&message);
++  if (!valid)
++    return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_EVENT,
++                        "invalid or duplicate release around a finger-up probe",
++                        error);
++  events->audit->parsed_a0_count++;
++  trace_step (events, in_flight ? "PROBE_IRQ0200" : "PROBE_LATE_IRQ0200",
++              TRUE, 0u);
++  return TRUE;
++}
++
++/* The finger is up: by a genuine IRQ 0x0200 that raced the probe, or by a
++ * probe sample without touch channels.  Same transition as IRQ0200. */
++static gboolean
++probe_deliver_finger_up (GoodixEnrollmentPostTlsEvents *events,
++                         const guint8                  *raw,
++                         gboolean                       from_sample,
++                         GError                       **error)
++{
++  const GoodixEnrollmentModelAudit *p =
++    &events->audit->lifecycle.plan.pipeline.protocol;
++
++  if (!goodix_enrollment_lifecycle_adapter_observe (
++        events->lifecycle, GOODIX_ENROLLMENT_EVENT_IRQ0200, NULL, 0u,
++        raw, GOODIX_ENROLLMENT_FDT_TABLE_LENGTH, 0u, error))
++    return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_EVENT,
++                        "finger-up probe release was rejected", error);
++  if (from_sample)
++    {
++      /* A late IRQ 0x0200 from the armed 0x34 may still follow, once. */
++      events->probe_stale_window_open = TRUE;
++      events->probe_late_seen = FALSE;
++    }
++  else
++    events->audit->irq0200_count++;
++  if (events->contact != NULL)
++    {
++      if (!events->contact (from_sample ? p->observed_primary_stage_count :
++                                          events->audit->irq0200_count,
++                            FALSE, events->contact_data, error))
++        return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_EVENT,
++                            "finger-up probe release delivery failed", error);
++      events->audit->finger_up_delivery_count++;
++    }
++  trace_step (events, from_sample ? "PROBE_FINGER_UP" : "IRQ0200", TRUE, 0u);
++  return TRUE;
++}
++
++static gboolean
++handle_probe_a0 (GoodixEnrollmentPostTlsEvents *events,
++                 const GoodixA0Message         *message,
++                 GError                       **error)
++{
++  gsize length;
++  const guint8 *body = g_bytes_get_data (message->body, &length);
++  const guint8 *raw = NULL;
++  guint16 flags = 0u;
++  gboolean still_down;
++
++  if (events->probe_event == GOODIX_ENROLLMENT_EVENT_ACK_36 &&
++      message->control == 0xb0 && length == 2u && body[0] == 0x36 &&
++      body[1] == 0x01)
++    {
++      events->probe_event = GOODIX_ENROLLMENT_EVENT_IRQ0100;
++      events->audit->ack_count++;
++      return TRUE;
++    }
++  if (events->probe_event != GOODIX_ENROLLMENT_EVENT_IRQ0100)
++    return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_EVENT,
++                        "finger-up probe was not acknowledged", error);
++  still_down = parse_irq (message, 0x36, 0x0100,
++                          GOODIX_FDT_FLAGS_CONTACT_SAMPLE, &flags, &raw);
++  if (!still_down &&
++      !parse_irq (message, 0x36, 0x0100, GOODIX_FDT_FLAGS_FINGER_UP,
++                  &flags, &raw))
++    return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_EVENT,
++                        "finger-up probe sample is not an FDT sample", error);
++  events->probe_event = GOODIX_ENROLLMENT_EVENT_NONE;
++  goodix_enrollment_prepared_command_clear (&events->probe);
++  if (events->probe_release_seen)
++    {
++      events->probe_release_seen = FALSE;
++      return probe_deliver_finger_up (events, events->probe_release_raw,
++                                      FALSE, error);
++    }
++  if (still_down)
++    {
++      trace_step (events, "PROBE_STILL_DOWN", TRUE, flags);
++      return TRUE;
++    }
++  /* No touch channel.  Only a sample inside the bounds of zero-mask
++   * recovery becomes a base table; otherwise keep waiting, as before. */
++  if (!is_unusable_zero_contact (message))
++    {
++      trace_step (events, "PROBE_INCONCLUSIVE", TRUE, flags);
++      return TRUE;
++    }
++  return probe_deliver_finger_up (events, raw, TRUE, error);
++}
++
+ static void
+ record_a0_mismatch (GoodixEnrollmentPostTlsEvents *events,
+                     GoodixEnrollmentEvent          expected,
+@@ -509,6 +706,13 @@ goodix_enrollment_post_tls_events_handle_a0 (
+   events->audit->parsed_a0_count++;
+   body = g_bytes_get_data (message.body, &body_length);
+ 
++  if (events->probe_event != GOODIX_ENROLLMENT_EVENT_NONE)
++    {
++      accepted = handle_probe_a0 (events, &message, error);
++      goodix_a0_message_clear (&message);
++      return accepted;
++    }
++
+   if (expected == GOODIX_ENROLLMENT_EVENT_IRQ2 &&
+       message.control == 0x32 && body_length == 16u &&
+       body[0] == 0x80 && body[1] == 0u &&
+@@ -573,6 +777,9 @@ goodix_enrollment_post_tls_events_handle_a0 (
+       if (accepted)
+         {
+           events->contact_started_us = g_get_monotonic_time ();
++          events->probe_count = 0u;
++          events->probe_stale_window_open = FALSE;
++          events->probe_late_seen = FALSE;
+           events->zero.stale_window_open = FALSE;
+           events->zero.late_seen = FALSE;
+           events->audit->irq2_count++;
+@@ -857,6 +1064,14 @@ goodix_enrollment_post_tls_events_prepare (
+       events->zero.awaiting_sample_request)
+     return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_STATE,
+                         "post-TLS event adapter is absent or terminal", error);
++  if (events->probe_event == GOODIX_ENROLLMENT_EVENT_COMMAND_36)
++    {
++      if (prepared == NULL)
++        return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_ARGUMENT,
++                            "finger-up probe output is absent", error);
++      *prepared = events->probe;
++      return TRUE;
++    }
+   if (events->irq80_rearm_event == GOODIX_ENROLLMENT_EVENT_COMMAND_32)
+     {
+       if (prepared == NULL)
+@@ -881,6 +1096,16 @@ goodix_enrollment_post_tls_events_commit (
+   if (events == NULL || events->failed || events->b0_pending->len != 0u)
+     return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_STATE,
+                         "post-TLS event adapter is absent or terminal", error);
++  if (events->probe_event != GOODIX_ENROLLMENT_EVENT_NONE)
++    {
++      if (events->probe_event != GOODIX_ENROLLMENT_EVENT_COMMAND_36 ||
++          command_event != GOODIX_ENROLLMENT_EVENT_COMMAND_36)
++        return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_STATE,
++                            "finger-up probe completion is unexpected", error);
++      events->probe_event = GOODIX_ENROLLMENT_EVENT_ACK_36;
++      trace_step (events, "PROBE_36", FALSE, 0u);
++      return TRUE;
++    }
+   if (events->irq80_rearm_event != GOODIX_ENROLLMENT_EVENT_NONE)
+     {
+       if (events->irq80_rearm_event != GOODIX_ENROLLMENT_EVENT_COMMAND_32 ||
+@@ -930,7 +1155,10 @@ goodix_enrollment_post_tls_events_contact_timeout (
+ 
+   if (!goodix_enrollment_post_tls_events_contact_in_progress (events))
+     return FALSE;
+-  waiting = goodix_enrollment_post_tls_events_get_expected_event (events);
++  /* A probe in flight is still the finger-up wait. */
++  waiting = events->probe_event != GOODIX_ENROLLMENT_EVENT_NONE ?
++    GOODIX_ENROLLMENT_EVENT_IRQ0200 :
++    goodix_enrollment_post_tls_events_get_expected_event (events);
+   awaiting_framework = events->zero.awaiting_sample_request;
+   trace_step (events, "TIMEOUT", FALSE, 0u);
+   g_set_error (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+@@ -943,6 +1171,9 @@ goodix_enrollment_post_tls_events_contact_timeout (
+   events->failed = TRUE;
+   events->irq80_rearm_event = GOODIX_ENROLLMENT_EVENT_NONE;
+   goodix_enrollment_prepared_command_clear (&events->irq80_rearm);
++  events->probe_event = GOODIX_ENROLLMENT_EVENT_NONE;
++  goodix_enrollment_prepared_command_clear (&events->probe);
++  events->probe_stale_window_open = FALSE;
+   goodix_enrollment_post_tls_events_close_zero_window (events);
+   events->audit->failed = TRUE;
+   clear_pending (events->b0_pending);
+@@ -953,11 +1184,13 @@ GoodixEnrollmentEvent
+ goodix_enrollment_post_tls_events_get_expected_event (
+   const GoodixEnrollmentPostTlsEvents *events)
+ {
+-  return events != NULL && !events->failed ?
+-    (events->irq80_rearm_event != GOODIX_ENROLLMENT_EVENT_NONE ?
+-     events->irq80_rearm_event :
+-     goodix_enrollment_lifecycle_adapter_get_expected_event (events->lifecycle)) :
+-    GOODIX_ENROLLMENT_EVENT_NONE;
++  if (events == NULL || events->failed)
++    return GOODIX_ENROLLMENT_EVENT_NONE;
++  if (events->probe_event != GOODIX_ENROLLMENT_EVENT_NONE)
++    return events->probe_event;
++  return events->irq80_rearm_event != GOODIX_ENROLLMENT_EVENT_NONE ?
++    events->irq80_rearm_event :
++    goodix_enrollment_lifecycle_adapter_get_expected_event (events->lifecycle);
+ }
+ 
+ gboolean
+diff --git a/libfprint-driver/goodix_enrollment_post_tls_events.h b/libfprint-driver/goodix_enrollment_post_tls_events.h
+index 65cf564..2104146 100644
+--- a/libfprint-driver/goodix_enrollment_post_tls_events.h
++++ b/libfprint-driver/goodix_enrollment_post_tls_events.h
+@@ -148,6 +148,28 @@ gboolean goodix_enrollment_post_tls_events_is_failed (
+  * finger-up event) froze the enrollment between two stages.  The host deadline
+  * fails closed; it never retries, reopens or writes to the device. */
+ #define GOODIX_ENROLLMENT_CONTACT_DEADLINE_SECONDS 8u
++/* Debian port: finger-up probe.  The sensor reports IRQ 0x0200 only when the
++ * finger leaves after the 0x34 arm; a finger already gone is never reported.
++ * While the graph waits for that event (second contact onwards), the owner may
++ * ask for a probe: the stage's 0x36 scan is sent again and its IRQ 0x0100
++ * sample is read.  No touch channel means the finger is up: the graph takes
++ * the finger-up transition with that sample as the next base table, exactly
++ * as zero-mask recovery does (and within the same raw bounds; outside them
++ * nothing is concluded).  Touch channels mean it is still down: nothing
++ * changes and the owner may probe again.  A genuine IRQ 0x0200 is honoured at
++ * any time, and one late IRQ 0x0200 after a probe-detected release is
++ * discarded.  Any other frame fails closed. */
++#define GOODIX_ENROLLMENT_RELEASE_PROBE_LIMIT 32u
++gboolean goodix_enrollment_post_tls_events_release_probe_available (
++  const GoodixEnrollmentPostTlsEvents *events);
++gboolean goodix_enrollment_post_tls_events_request_release_probe (
++  GoodixEnrollmentPostTlsEvents *events, GError **error);
++/* Passive, like consume_stale_release: records a finger-up that races a probe
++ * in flight, or drops the single late one after a probe-detected release. */
++gboolean goodix_enrollment_post_tls_events_consume_probe_release (
++  GoodixEnrollmentPostTlsEvents *events, GBytes *frame,
++  gboolean *handled, GError **error);
++
+ gboolean goodix_enrollment_post_tls_events_contact_in_progress (
+   const GoodixEnrollmentPostTlsEvents *events);
+ gboolean goodix_enrollment_post_tls_events_contact_timeout (
+diff --git a/libfprint-driver/goodix_fpimage_device.c b/libfprint-driver/goodix_fpimage_device.c
+index 55370e0..15ad3ee 100644
+--- a/libfprint-driver/goodix_fpimage_device.c
++++ b/libfprint-driver/goodix_fpimage_device.c
+@@ -98,6 +98,8 @@ struct _GoodixDeviceContext
+   guint64                    release_watchdog_generation;
+   guint                      enroll_watchdog;
+   guint64                    enroll_watchdog_generation;
++  guint                      release_probe_timer;
++  guint64                    release_probe_generation;
+   gboolean                   operator_epoch;
+   GoodixPreSessionRxSyncAudit pre_session_rx_sync_audit;
+   gint64                      pre_session_rx_sync_started_us;
+@@ -244,6 +246,7 @@ static gboolean login_close_idle (gpointer data);
+ static gboolean login_deadline (gpointer data);
+ static void release_watchdog_arm (GoodixDeviceContext *ctx);
+ static void enroll_watchdog_arm (GoodixDeviceContext *ctx);
++static void release_probe_reschedule (GoodixDeviceContext *ctx);
+ static const gchar *framework_state_name (FpiImageDeviceState state);
+ static void login_maybe_report_release (GoodixDeviceContext *ctx);
+ 
+@@ -1250,6 +1253,7 @@ static void context_a0_consumer (guint8 type, GBytes *frame, gpointer user_data)
+     goodix_post_tls_lifecycle_handle_a0 (ctx->post_tls_lifecycle, frame);
+   else if (ctx->secure_session != NULL)
+     goodix_secure_session_handle_a0 (ctx->secure_session, frame);
++  release_probe_reschedule (ctx);
+ }
+ static void context_b0_consumer (guint8 type, GBytes *frame, gpointer user_data)
+ {
+@@ -1568,6 +1572,7 @@ goodix_device_context_free (GoodixDeviceContext              *ctx,
+   g_clear_handle_id (&ctx->login_deadline, g_source_remove);
+   g_clear_handle_id (&ctx->release_watchdog, g_source_remove);
+   g_clear_handle_id (&ctx->enroll_watchdog, g_source_remove);
++  g_clear_handle_id (&ctx->release_probe_timer, g_source_remove);
+ #ifdef GOODIX_LIBFPRINT_CHICAGO
+   goodix_chicago_clear_binding (ctx->chicago);
+ #endif
+@@ -1890,6 +1895,7 @@ goodix_device_context_release_epoch_objects (GoodixDeviceContext *ctx)
+   goodix_tls_server_free (ctx->tls_server);
+   ctx->tls_server = NULL;
+   g_clear_handle_id (&ctx->enroll_watchdog, g_source_remove);
++  g_clear_handle_id (&ctx->release_probe_timer, g_source_remove);
+   goodix_enrollment_fpi_usb_binding_free (ctx->enrollment_binding);
+   ctx->enrollment_binding = NULL;
+   goodix_enrollment_post_tls_events_free (ctx->pending_enrollment_events);
+@@ -2184,6 +2190,7 @@ goodix_device_context_set_terminal_fence (GoodixDeviceContext *ctx)
+   ctx->terminal_fence = TRUE;
+   g_clear_handle_id (&ctx->release_watchdog, g_source_remove);
+   g_clear_handle_id (&ctx->enroll_watchdog, g_source_remove);
++  g_clear_handle_id (&ctx->release_probe_timer, g_source_remove);
+   goodix_enrollment_fpi_usb_binding_cancel (
+     ctx->enrollment_binding, "GoodixDeviceContext terminal fence");
+   if (ctx->secure_session != NULL &&
+@@ -2973,6 +2980,63 @@ enroll_watchdog_arm (GoodixDeviceContext *ctx)
+     GOODIX_ENROLLMENT_CONTACT_DEADLINE_SECONDS, enroll_watchdog_expired, ctx);
+ }
+ 
++/* Debian port: finger-up probe.  The sensor reports the finger leaving only
++ * if it leaves after the 0x34 arm; a quick tap can be gone before that, and
++ * the wait then never ends.  While either engine waits for that event, ask it
++ * to read the touch state every GOODIX_RELEASE_PROBE_INTERVAL_MS.  The first
++ * probe is late enough for an ordinary release event to arrive on its own. */
++#define GOODIX_RELEASE_PROBE_INTERVAL_MS 400u
++
++static gboolean
++release_probe_wanted (GoodixDeviceContext *ctx)
++{
++  if (ctx->terminal_fence || ctx->generation == 0 ||
++      g_cancellable_is_cancelled (ctx->activation_cancellable))
++    return FALSE;
++  if (ctx->enrollment_binding != NULL)
++    return fpi_device_get_current_action (FP_DEVICE (ctx->device)) ==
++             FPI_DEVICE_ACTION_ENROLL &&
++           goodix_enrollment_fpi_usb_binding_release_probe_due (
++             ctx->enrollment_binding);
++  return ctx->post_tls_lifecycle != NULL &&
++         goodix_post_tls_lifecycle_release_probe_due (ctx->post_tls_lifecycle);
++}
++
++static gboolean
++release_probe_expired (gpointer data)
++{
++  GoodixDeviceContext *ctx = data;
++  g_autoptr(GError) error = NULL;
++
++  ctx->release_probe_timer = 0;
++  if (ctx->generation != ctx->release_probe_generation ||
++      ctx->handling_enrollment_a0 || !release_probe_wanted (ctx))
++    return G_SOURCE_REMOVE;
++  if (ctx->enrollment_binding == NULL)
++    goodix_post_tls_lifecycle_release_probe (ctx->post_tls_lifecycle);
++  else if (!goodix_enrollment_fpi_usb_binding_request_release_probe (
++             ctx->enrollment_binding, &error))
++    context_protocol_failure (ctx, error);
++  return G_SOURCE_REMOVE;
++}
++
++/* Called after every A0: the timer runs only while a probe is wanted, so it
++ * always measures from the start of the wait or from the previous probe. */
++static void
++release_probe_reschedule (GoodixDeviceContext *ctx)
++{
++  if (!release_probe_wanted (ctx))
++    {
++      g_clear_handle_id (&ctx->release_probe_timer, g_source_remove);
++      return;
++    }
++  if (ctx->release_probe_timer != 0)
++    return;
++  ctx->release_probe_generation = ctx->generation;
++  ctx->release_probe_timer = g_timeout_add (
++    GOODIX_RELEASE_PROBE_INTERVAL_MS, release_probe_expired, ctx);
++}
++
+ static gboolean
+ login_deadline (gpointer data)
+ {
+diff --git a/libfprint-driver/goodix_post_tls_lifecycle.c b/libfprint-driver/goodix_post_tls_lifecycle.c
+index fdc72b5..a71daa7 100644
+--- a/libfprint-driver/goodix_post_tls_lifecycle.c
++++ b/libfprint-driver/goodix_post_tls_lifecycle.c
+@@ -58,6 +58,12 @@ struct _GoodixPostTlsLifecycle
+   guint8 first_up_table[GOODIX_POST_TLS_FDT_TABLE_LENGTH];
+   guint16 first_down_flags;
+   gint64 release_started_us;
++  /* Finger-up probe: 0 idle, 1 awaiting the 0x36 ACK, 2 awaiting its sample. */
++  guint8 release_probe;
++  guint release_probe_count;
++  gboolean release_seen_in_probe;
++  gboolean release_stale_window;
++  gboolean release_late_seen;
+   guint8 fresh_down_table[GOODIX_POST_TLS_FDT_TABLE_LENGTH];
+   guint16 fdt_raw[GOODIX_POST_TLS_FDT_SAMPLE_LIMIT][GOODIX_FDT_CHANNEL_COUNT];
+   guint fdt_raw_count;
+@@ -414,7 +420,7 @@ expected_a0_event (GoodixPostTlsPhase phase,
+     case GOODIX_POST_TLS_PHASE_SECOND_IRQ2:
+       return "FINGER_DOWN_IRQ0002";
+     case GOODIX_POST_TLS_PHASE_RELEASE_IRQ200:
+-      return "FINGER_UP_IRQ0200";
++      return "FINGER_UP_IRQ0200_OR_PROBE";
+     case GOODIX_POST_TLS_PHASE_FDT_NAV_1:
+       return ack_seen ? "NAV" : "ACK";
+     case GOODIX_POST_TLS_PHASE_FDT_82:
+@@ -656,6 +662,37 @@ goodix_post_tls_lifecycle_handle_a0 (GoodixPostTlsLifecycle *lifecycle,
+     return;
+ 
+   phase_at_entry = lifecycle->phase;
++  if (lifecycle->release_stale_window)
++    {
++      gsize wire_length;
++      const guint8 *wire = g_bytes_get_data (frame, &wire_length);
++
++      if (wire_length >= 5u && wire[4] == 0x34)
++        {
++          guint8 discard[GOODIX_POST_TLS_FDT_TABLE_LENGTH];
++          gboolean valid;
++
++          if (!parse_message (lifecycle, frame, &message))
++            return;
++          valid = !lifecycle->release_late_seen &&
++                  event_fields (&message, &irq, &flags, &raw) &&
++                  irq == 0x0200 &&
++                  goodix_fdt_derive_down_table (raw, flags, discard);
++          memset (discard, 0, sizeof discard);
++          goodix_a0_message_clear (&message);
++          if (!valid)
++            {
++              lifecycle_fail_literal (
++                lifecycle, GOODIX_POST_TLS_ERROR_PROTOCOL,
++                "invalid or duplicate release after a finger-up probe");
++              return;
++            }
++          lifecycle->release_late_seen = TRUE;
++          g_message ("GOODIX_RELEASE event=late-irq elapsed_ms=%u",
++                     release_elapsed_ms (lifecycle));
++          return;
++        }
++    }
+   if ((lifecycle->phase == GOODIX_POST_TLS_PHASE_FDT_NAV_1 &&
+        lifecycle->ack_seen) ||
+       lifecycle->phase == GOODIX_POST_TLS_PHASE_RELEASE_NAV)
+@@ -945,6 +982,67 @@ goodix_post_tls_lifecycle_handle_a0 (GoodixPostTlsLifecycle *lifecycle,
+                  release_elapsed_ms (lifecycle));
+       break;
+     case GOODIX_POST_TLS_PHASE_RELEASE_IRQ200:
++      if (lifecycle->release_probe != 0u && message.control != 0x34)
++        {
++          if (lifecycle->release_probe == 1u)
++            {
++              if (!accept_ack (lifecycle, &message))
++                goto unexpected;
++              lifecycle->release_probe = 2u;
++              break;
++            }
++          if (message.control != 0x36 ||
++              !event_fields (&message, &irq, &flags, &raw) ||
++              irq != 0x0100 ||
++              (flags != 0u &&
++               !goodix_fdt_irq_flags_valid (GOODIX_FDT_FLAGS_CONTACT_SAMPLE,
++                                            flags)))
++            goto unexpected;
++          lifecycle->release_probe = 0u;
++          if (lifecycle->release_seen_in_probe)
++            {
++              /* A genuine IRQ 0x0200 raced the probe: it already supplied the
++               * fresh base table. */
++              lifecycle->release_seen_in_probe = FALSE;
++              g_message ("GOODIX_RELEASE event=probe result=irq-during-probe "
++                         "flags=0x%04x probes=%u elapsed_ms=%u", flags,
++                         lifecycle->release_probe_count,
++                         release_elapsed_ms (lifecycle));
++            }
++          else if (flags == 0u)
++            {
++              if (!goodix_fdt_derive_down_table (
++                    raw, flags, lifecycle->fresh_down_table))
++                goto unexpected;
++              lifecycle->fresh_down_valid = TRUE;
++              /* The armed 0x34 may still report its own IRQ 0x0200, once. */
++              lifecycle->release_stale_window = TRUE;
++              lifecycle->release_late_seen = FALSE;
++              if (lifecycle->audit != NULL)
++                {
++                  lifecycle->audit->fresh_down_table_count++;
++                  lifecycle->audit->fresh_down_table = TRUE;
++                  lifecycle->audit->post_up_0x20_count++;
++                }
++              g_message ("GOODIX_RELEASE event=probe result=finger-up "
++                         "flags=0x0000 probes=%u elapsed_ms=%u",
++                         lifecycle->release_probe_count,
++                         release_elapsed_ms (lifecycle));
++            }
++          else
++            {
++              g_message ("GOODIX_RELEASE event=probe result=still-down "
++                         "flags=0x%04x probes=%u elapsed_ms=%u", flags,
++                         lifecycle->release_probe_count,
++                         release_elapsed_ms (lifecycle));
++              break;
++            }
++          submit_or_fail (lifecycle,
++                          submit_simple (lifecycle, 0x20,
++                                         GOODIX_POST_TLS_PHASE_RELEASE_20,
++                                         &error), &error);
++          break;
++        }
+       if (message.control == 0x34 &&
+           event_fields (&message, &irq, &flags, &raw))
+         g_message ("GOODIX_RELEASE event=irq irq=0x%04x flags=0x%04x "
+@@ -952,7 +1050,7 @@ goodix_post_tls_lifecycle_handle_a0 (GoodixPostTlsLifecycle *lifecycle,
+                    release_elapsed_ms (lifecycle));
+       if (message.control != 0x34 ||
+           !event_fields (&message, &irq, &flags, &raw) ||
+-          irq != 0x0200 ||
++          irq != 0x0200 || lifecycle->release_seen_in_probe ||
+           !goodix_fdt_derive_down_table (
+             raw, flags, lifecycle->fresh_down_table))
+         goto unexpected;
+@@ -964,6 +1062,13 @@ goodix_post_tls_lifecycle_handle_a0 (GoodixPostTlsLifecycle *lifecycle,
+           lifecycle->audit->fresh_down_table = TRUE;
+           lifecycle->audit->post_up_0x20_count++;
+         }
++      if (lifecycle->release_probe != 0u)
++        {
++          /* A probe is in flight: its ACK and sample must be consumed before
++           * the release tail sends 0x20. */
++          lifecycle->release_seen_in_probe = TRUE;
++          break;
++        }
+       submit_or_fail (lifecycle,
+                       submit_simple (lifecycle, 0x20,
+                                      GOODIX_POST_TLS_PHASE_RELEASE_20,
+@@ -1188,6 +1293,11 @@ goodix_post_tls_lifecycle_handle_plaintext (GoodixPostTlsLifecycle *lifecycle,
+                    lifecycle->first_down_flags, up_hex);
+       }
+       lifecycle->release_started_us = g_get_monotonic_time ();
++      lifecycle->release_probe = 0u;
++      lifecycle->release_probe_count = 0u;
++      lifecycle->release_seen_in_probe = FALSE;
++      lifecycle->release_stale_window = FALSE;
++      lifecycle->release_late_seen = FALSE;
+       submit_or_fail (lifecycle,
+                       submit_command (lifecycle, 0x34, body34, sizeof body34,
+                                       GOODIX_POST_TLS_PHASE_RELEASE_34,
+@@ -1261,6 +1371,37 @@ goodix_post_tls_lifecycle_in_release (const GoodixPostTlsLifecycle *lifecycle)
+          lifecycle->phase <= GOODIX_POST_TLS_PHASE_RELEASE_NAV;
+ }
+ 
++gboolean
++goodix_post_tls_lifecycle_release_probe_due (
++  const GoodixPostTlsLifecycle *lifecycle)
++{
++  return lifecycle != NULL &&
++         lifecycle->phase == GOODIX_POST_TLS_PHASE_RELEASE_IRQ200 &&
++         lifecycle->release_probe == 0u && !lifecycle->out_pending &&
++         !lifecycle->release_seen_in_probe &&
++         lifecycle->release_probe_count < GOODIX_POST_TLS_RELEASE_PROBE_LIMIT;
++}
++
++void
++goodix_post_tls_lifecycle_release_probe (GoodixPostTlsLifecycle *lifecycle)
++{
++  guint8 body[14] = { 0x09, 0x01 };
++  g_autoptr(GError) error = NULL;
++
++  if (!goodix_post_tls_lifecycle_release_probe_due (lifecycle))
++    return;
++  /* Same scan and base table as the FDT calibration before the 0x32 arm. */
++  memcpy (body + 2, lifecycle->current_fdt_table, 12);
++  lifecycle->release_probe_count++;
++  lifecycle->release_probe = 1u;
++  g_message ("GOODIX_RELEASE event=probe36 probes=%u elapsed_ms=%u",
++             lifecycle->release_probe_count, release_elapsed_ms (lifecycle));
++  submit_or_fail (lifecycle,
++                  submit_command (lifecycle, 0x36, body, sizeof body,
++                                  GOODIX_POST_TLS_PHASE_RELEASE_IRQ200,
++                                  &error), &error);
++}
++
+ gboolean
+ goodix_post_tls_lifecycle_release_timeout (GoodixPostTlsLifecycle *lifecycle)
+ {
+@@ -1272,10 +1413,12 @@ goodix_post_tls_lifecycle_release_timeout (GoodixPostTlsLifecycle *lifecycle)
+   if (lifecycle->audit != NULL)
+     lifecycle->audit->release_timeout_count++;
+   g_message ("GOODIX_RELEASE event=timeout phase=%s elapsed_ms=%u "
+-             "out_pending=%u down_flags=0x%04x",
++             "out_pending=%u down_flags=0x%04x probes=%u probe_pending=%u",
+              goodix_post_tls_phase_name (phase),
+              release_elapsed_ms (lifecycle),
+-             (guint) lifecycle->out_pending, lifecycle->first_down_flags);
++             (guint) lifecycle->out_pending, lifecycle->first_down_flags,
++             lifecycle->release_probe_count,
++             (guint) lifecycle->release_probe);
+   lifecycle_fail (lifecycle, g_error_new (
+     G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+     "Goodix finger release was not observed (phase %s); "
+diff --git a/libfprint-driver/goodix_post_tls_lifecycle.h b/libfprint-driver/goodix_post_tls_lifecycle.h
+index d607c2e..a8652f3 100644
+--- a/libfprint-driver/goodix_post_tls_lifecycle.h
++++ b/libfprint-driver/goodix_post_tls_lifecycle.h
+@@ -192,6 +192,20 @@ void goodix_post_tls_lifecycle_timeout (GoodixPostTlsLifecycle *lifecycle);
+  * libfprint action waiting forever.  The host deadline fails closed; it never
+  * retries, reopens or writes to the device. */
+ #define GOODIX_POST_TLS_RELEASE_DEADLINE_SECONDS 8u
++/* Finger-up probe.  The sensor reports IRQ 0x0200 only when the finger leaves
++ * after the 0x34 arm; a finger already gone is never reported.  While the
++ * lifecycle waits for that event the owner may ask for a probe: an FDT scan
++ * (0x36 with the base table of the finger-down arm) whose IRQ 0x0100 sample
++ * tells whether a touch channel is still active.  None: the finger is up and
++ * the release tail continues with that sample as the fresh base table.  Some:
++ * nothing changes and the owner may probe again.  A genuine IRQ 0x0200 is
++ * honoured at any time, and one late IRQ 0x0200 after a probe-detected
++ * release is discarded.  Any other frame fails closed. */
++#define GOODIX_POST_TLS_RELEASE_PROBE_LIMIT 32u
++gboolean goodix_post_tls_lifecycle_release_probe_due (
++  const GoodixPostTlsLifecycle *lifecycle);
++void goodix_post_tls_lifecycle_release_probe (
++  GoodixPostTlsLifecycle *lifecycle);
+ gboolean goodix_post_tls_lifecycle_in_release (
+   const GoodixPostTlsLifecycle *lifecycle);
+ gboolean goodix_post_tls_lifecycle_release_timeout (
+diff --git a/libfprint-driver/tests/test_goodix_enrollment_a0.c b/libfprint-driver/tests/test_goodix_enrollment_a0.c
+index faf8ec6..924d4b0 100644
+--- a/libfprint-driver/tests/test_goodix_enrollment_a0.c
++++ b/libfprint-driver/tests/test_goodix_enrollment_a0.c
+@@ -634,6 +634,400 @@ test_contact_timeout_inert_between_contacts (void)
+   fixture_clear (&f);
+ }
+ 
++/* --- Debian port: finger-up probe --------------------------------------- */
++
++/* As reach_sample(), with the contact callback the driver installs. */
++static void
++reach_sample_with_contact (Fixture *f, guint stage)
++{
++  irq80_fixture_init (f);
++  for (guint contact = 1u; contact < stage; contact++)
++    {
++      begin_contact (f, contact);
++      finish_contact (f, contact, 0x002f);
++    }
++  begin_contact (f, stage);
++}
++
++/* Contact `stage` has delivered its image and waits for the finger-up. */
++static void
++reach_finger_up_wait (Fixture *f, guint stage)
++{
++  reach_sample_with_contact (f, stage);
++  if (stage > 1u)
++    {
++      accept_irq (f, 0x36, 0x0100, 0x002f);
++      ack (f, 0x20);
++      feed_b0 (f, FALSE);
++      ack (f, 0x34);
++    }
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f->events), ==,
++                   GOODIX_ENROLLMENT_EVENT_IRQ0200);
++  g_assert_cmpuint (f->images, ==, stage);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_has_pending (f->binding));
++}
++
++static void
++send_probe (Fixture *f)
++{
++  g_autoptr(GError) error = NULL;
++  guint sent = f->commands[0x36];
++  guint images = f->images;
++  guint ups = f->up_count;
++
++  g_assert_true (goodix_enrollment_fpi_usb_binding_release_probe_due (f->binding));
++  g_assert_true (goodix_enrollment_fpi_usb_binding_request_release_probe (f->binding, &error));
++  g_assert_no_error (error);
++  g_assert_cmpuint (f->commands[0x36], ==, sent + 1u);
++  g_assert_cmphex (f->last_control, ==, 0x36);
++  g_assert_true (goodix_enrollment_fpi_usb_binding_has_pending (f->binding));
++  /* One probe at a time: asking again changes nothing. */
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f->binding));
++  g_assert_true (goodix_enrollment_fpi_usb_binding_request_release_probe (f->binding, &error));
++  g_assert_no_error (error);
++  g_assert_cmpuint (f->commands[0x36], ==, sent + 1u);
++  g_assert_cmpuint (f->images, ==, images);
++  g_assert_cmpuint (f->up_count, ==, ups);
++  g_assert_true (goodix_enrollment_post_tls_events_contact_in_progress (f->events));
++}
++
++/* The last OUT is the 0x32 rearm carrying this base table. */
++static void
++assert_rearm_table (Fixture *f, guint8 first_channel)
++{
++  guint8 body[14] = { 0x08, 0x01 };
++  gboolean found = FALSE;
++
++  for (guint i = 0; i < 6u; i++)
++    {
++      body[2u + 2u * i] = 0x80;
++      body[3u + 2u * i] = i == 0u ? first_channel : (guint8) ((0x88u + 2u * i) >> 1);
++    }
++  g_assert_true (goodix_enrollment_fpi_usb_binding_has_pending (f->binding));
++  g_assert_cmphex (f->last_control, ==, 0x32);
++  for (gsize at = 0; at + sizeof body <= sizeof f->last_out && !found; at++)
++    found = memcmp (f->last_out + at, body, sizeof body) == 0;
++  g_assert_true (found);
++}
++
++/* The field report, fixed: the finger left before the 0x34 arm, so IRQ 0x0200
++ * never comes.  The probe reads "no touch channel" and enrollment goes on. */
++static void
++test_release_probe_finger_already_up (gconstpointer data)
++{
++  guint stage = GPOINTER_TO_UINT (data);
++  g_autoptr(GBytes) sample = zero_mask_raw_frame (0u, 0x0064);
++  guint8 scan[64];
++  Fixture f;
++
++  reach_sample_with_contact (&f, stage);
++  memcpy (scan, f.last_out, sizeof scan);
++  g_assert_cmphex (f.last_control, ==, 0x36);
++  accept_irq (&f, 0x36, 0x0100, 0x002f);
++  ack (&f, 0x20);
++  feed_b0 (&f, FALSE);
++  ack (&f, 0x34);
++  g_assert_cmpuint (f.up_count, ==, stage - 1u);
++
++  send_probe (&f);
++  /* Byte for byte the auxiliary scan this stage already sent. */
++  g_assert_cmpmem (scan, sizeof scan, f.last_out, sizeof f.last_out);
++  ack (&f, 0x36);
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f.events), ==,
++                   GOODIX_ENROLLMENT_EVENT_IRQ0100);
++  g_assert_cmpuint (f.up_count, ==, stage - 1u);
++  accept_a0 (&f, sample);
++  g_assert_cmpuint (f.up_count, ==, stage);
++  g_assert_cmpuint (f.audit.finger_up_delivery_count, ==, stage);
++  g_assert_cmpuint (f.audit.irq0200_count, ==, stage - 1u);
++  g_assert_cmpuint (f.images, ==, stage);
++  /* The sample is the next base table, as in zero-mask recovery. */
++  assert_rearm_table (&f, 0x32);
++  ack (&f, 0x32);
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f.events), ==,
++                   GOODIX_ENROLLMENT_EVENT_IRQ2);
++  g_assert_cmpuint (f.audit.lifecycle.plan.inter_stage_rearm_count, ==, stage);
++  g_assert_false (goodix_enrollment_post_tls_events_contact_in_progress (f.events));
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++
++  /* Enrollment goes on, and the next contact may be probed again. */
++  begin_contact (&f, stage + 1u);
++  accept_irq (&f, 0x36, 0x0100, 0x002f);
++  ack (&f, 0x20);
++  feed_b0 (&f, FALSE);
++  ack (&f, 0x34);
++  g_assert_cmpuint (f.images, ==, stage + 1u);
++  send_probe (&f);
++  ack (&f, 0x36);
++  accept_irq (&f, 0x36, 0x0100, 0u);
++  g_assert_cmpuint (f.up_count, ==, stage + 1u);
++  assert_rearm_table (&f, 0x44);
++  ack (&f, 0x32);
++  begin_contact (&f, stage + 2u);
++  finish_contact (&f, stage + 2u, 0x002f);
++  g_assert_cmpuint (f.images, ==, stage + 2u);
++  g_assert_cmpuint (f.up_count, ==, stage + 2u);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_is_failed (f.binding));
++  g_assert_cmpuint (f.audit.rejected_inbound_count, ==, 0u);
++  g_assert_cmpuint (goodix_fpi_usb_backend_get_real_submit_count (f.backend), ==, 0u);
++  fixture_clear (&f);
++}
++
++/* A finger that is still down: the probe changes nothing, and the genuine
++ * IRQ 0x0200 ends the contact as before. */
++static void
++test_release_probe_still_down (void)
++{
++  g_autoptr(GBytes) late = irq_frame (0x34, 0x0200, 0u, 16u);
++  g_autoptr(GBytes) touched = irq_frame (0x36, 0x0100, 0x003d, 16u);
++  /* No touch channel, but a raw value that cannot become a base table:
++   * nothing is concluded from it. */
++  g_autoptr(GBytes) out_of_range = zero_mask_raw_frame (0u, 0x0000);
++  Fixture f;
++
++  reach_finger_up_wait (&f, 3u);
++  for (guint i = 0; i < 3u; i++)
++    {
++      guint commands[256];
++
++      send_probe (&f);
++      ack (&f, 0x36);
++      memcpy (commands, f.commands, sizeof commands);
++      accept_a0 (&f, i == 2u ? out_of_range : touched);
++      g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f.events), ==,
++                       GOODIX_ENROLLMENT_EVENT_IRQ0200);
++      g_assert_cmpmem (commands, sizeof commands, f.commands, sizeof f.commands);
++      g_assert_false (goodix_enrollment_fpi_usb_binding_has_pending (f.binding));
++      g_assert_cmpuint (f.up_count, ==, 2u);
++      g_assert_true (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++    }
++  accept_irq (&f, 0x34, 0x0200, 0u);
++  g_assert_cmpuint (f.up_count, ==, 3u);
++  g_assert_cmpuint (f.audit.irq0200_count, ==, 3u);
++  assert_rearm_table (&f, 0x44);
++  ack (&f, 0x32);
++  g_assert_cmpuint (f.audit.lifecycle.plan.inter_stage_rearm_count, ==, 3u);
++  /* The release was genuine: a second one is not excused. */
++  reject_without_progress (&f, late, NULL, FALSE);
++  fixture_clear (&f);
++}
++
++/* The finger leaves while a probe is in flight: the release is kept, the
++ * probe's ACK and sample are consumed, then the contact ends once. */
++static void
++test_release_probe_race (gconstpointer data)
++{
++  gboolean before_ack = GPOINTER_TO_UINT (data) == 0u;
++  g_autoptr(GBytes) sample = zero_mask_raw_frame (0u, 0x0064);
++  g_autoptr(GBytes) late = irq_frame (0x34, 0x0200, 0u, 16u);
++  Fixture f;
++
++  reach_finger_up_wait (&f, 3u);
++  send_probe (&f);
++  if (before_ack)
++    {
++      /* The probe's OUT has not even completed. */
++      accept_irq (&f, 0x34, 0x0200, 0u);
++      g_assert_true (goodix_enrollment_fpi_usb_binding_has_pending (f.binding));
++    }
++  ack (&f, 0x36);
++  if (!before_ack)
++    accept_irq (&f, 0x34, 0x0200, 0u);
++  g_assert_cmpuint (f.up_count, ==, 2u);
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f.events), ==,
++                   GOODIX_ENROLLMENT_EVENT_IRQ0100);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  accept_a0 (&f, sample);
++  g_assert_cmpuint (f.up_count, ==, 3u);
++  g_assert_cmpuint (f.audit.irq0200_count, ==, 3u);
++  g_assert_cmpuint (f.audit.finger_up_delivery_count, ==, 3u);
++  /* The base table is the one of the genuine release, not of the sample. */
++  assert_rearm_table (&f, 0x44);
++  ack (&f, 0x32);
++  g_assert_cmpuint (f.audit.lifecycle.plan.inter_stage_rearm_count, ==, 3u);
++  reject_without_progress (&f, late, NULL, FALSE);
++  fixture_clear (&f);
++}
++
++/* After a probe-detected release the armed 0x34 may still report: that one
++ * IRQ 0x0200 is dropped, a second one fails closed, and the excuse ends with
++ * the next finger-down. */
++static void
++test_release_probe_late_release (gconstpointer data)
++{
++  guint variant = GPOINTER_TO_UINT (data);
++  g_autoptr(GBytes) late = irq_frame (0x34, 0x0200, 0u, 16u);
++  guint commands[256];
++  Fixture f;
++
++  reach_finger_up_wait (&f, 3u);
++  send_probe (&f);
++  ack (&f, 0x36);
++  accept_irq (&f, 0x36, 0x0100, 0u);
++  g_assert_cmpuint (f.up_count, ==, 3u);
++  assert_rearm_table (&f, 0x44);
++  if (variant == 2u)
++    {
++      ack (&f, 0x32);
++      accept_irq (&f, 0x32, 0x0002, 0x002f);
++      reject_without_progress (&f, late, NULL, FALSE);
++      fixture_clear (&f);
++      return;
++    }
++  if (variant == 1u)
++    ack (&f, 0x32);
++  memcpy (commands, f.commands, sizeof commands);
++  accept_a0 (&f, late);
++  g_assert_cmpmem (commands, sizeof commands, f.commands, sizeof f.commands);
++  g_assert_cmpuint (f.up_count, ==, 3u);
++  g_assert_cmpuint (f.audit.irq0200_count, ==, 2u);
++  g_assert_cmpuint (f.audit.rejected_inbound_count, ==, 0u);
++  if (variant == 0u)
++    ack (&f, 0x32);
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f.events), ==,
++                   GOODIX_ENROLLMENT_EVENT_IRQ2);
++  reject_without_progress (&f, late, "duplicate", FALSE);
++  fixture_clear (&f);
++}
++
++/* No probe outside a finger-up wait of the second contact or later. */
++static void
++test_release_probe_not_due (void)
++{
++  g_autoptr(GError) error = NULL;
++  guint commands[256];
++  Fixture f;
++
++  fixture_init (&f);
++  memcpy (commands, f.commands, sizeof commands);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (NULL));
++  /* First contact: there is no previous base table to scan against. */
++  begin_contact (&f, 1u);
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f.events), ==,
++                   GOODIX_ENROLLMENT_EVENT_IRQ0200);
++  memcpy (commands, f.commands, sizeof commands);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  g_assert_true (goodix_enrollment_fpi_usb_binding_request_release_probe (f.binding, &error));
++  g_assert_no_error (error);
++  g_assert_cmpmem (commands, sizeof commands, f.commands, sizeof f.commands);
++  finish_contact (&f, 1u, 0x002f);
++  /* Waiting for the next finger. */
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  /* Second contact, before its own scan result. */
++  begin_contact (&f, 2u);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  accept_irq (&f, 0x36, 0x0100, 0x002f);
++  ack (&f, 0x20);
++  feed_b0 (&f, FALSE);
++  /* The 0x34 arm is still on its way. */
++  g_assert_true (goodix_enrollment_fpi_usb_binding_has_pending (f.binding));
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  memcpy (commands, f.commands, sizeof commands);
++  g_assert_true (goodix_enrollment_fpi_usb_binding_request_release_probe (f.binding, &error));
++  g_assert_no_error (error);
++  g_assert_cmpmem (commands, sizeof commands, f.commands, sizeof f.commands);
++  ack (&f, 0x34);
++  g_assert_true (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  accept_irq (&f, 0x34, 0x0200, 0u);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  ack (&f, 0x32);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_is_failed (f.binding));
++  /* Asked directly, the event layer refuses and fails closed. */
++  g_assert_false (goodix_enrollment_post_tls_events_request_release_probe (f.events, &error));
++  g_assert_nonnull (error);
++  g_assert_true (goodix_enrollment_post_tls_events_is_failed (f.events));
++  fixture_clear (&f);
++}
++
++/* Anything but the probe's own ACK and sample, or one release, fails closed. */
++static void
++test_release_probe_rejects (gconstpointer data)
++{
++  guint scenario = GPOINTER_TO_UINT (data);
++  const guint8 other_ack[] = { 0x34, 0x01 };
++  g_autoptr(GBytes) wrong_ack = frame (0xb0, other_ack, sizeof other_ack);
++  g_autoptr(GBytes) reserved = irq_frame (0x36, 0x0100, 0x0040, 16u);
++  g_autoptr(GBytes) wrong_irq = irq_frame (0x36, 0x0200, 0u, 16u);
++  g_autoptr(GBytes) release = irq_frame (0x34, 0x0200, 0u, 16u);
++  g_autoptr(GBytes) touched_release = irq_frame (0x34, 0x0200, 0x0001, 16u);
++  g_autoptr(GBytes) finger_down = irq_frame (0x32, 0x0002, 0x002f, 16u);
++  Fixture f;
++
++  reach_finger_up_wait (&f, 2u);
++  send_probe (&f);
++  switch (scenario)
++    {
++    case 0u: /* an ACK for another command */
++      goodix_fpi_usb_backend_complete_out (f.backend, 7u, NULL);
++      reject_without_progress (&f, wrong_ack, NULL, FALSE);
++      break;
++    case 1u: /* reserved flag bits in the sample */
++      ack (&f, 0x36);
++      reject_without_progress (&f, reserved, NULL, FALSE);
++      break;
++    case 2u: /* an FDT event of another kind */
++      ack (&f, 0x36);
++      reject_without_progress (&f, wrong_irq, NULL, FALSE);
++      break;
++    case 3u: /* two releases during one probe */
++      accept_a0 (&f, release);
++      goodix_fpi_usb_backend_complete_out (f.backend, 7u, NULL);
++      reject_without_progress (&f, release, "duplicate", FALSE);
++      break;
++    case 4u: /* a release that still reports touch channels */
++      goodix_fpi_usb_backend_complete_out (f.backend, 7u, NULL);
++      reject_without_progress (&f, touched_release, NULL, FALSE);
++      break;
++    case 5u: /* a finger-down where the sample is owed */
++      ack (&f, 0x36);
++      reject_without_progress (&f, finger_down, NULL, FALSE);
++      break;
++    default:
++      g_assert_not_reached ();
++    }
++  g_assert_cmpuint (f.up_count, ==, 1u);
++  g_assert_cmpuint (f.audit.lifecycle.plan.inter_stage_rearm_count, ==, 1u);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  fixture_clear (&f);
++}
++
++/* The probe never replaces the deadline: a finger that stays down, or a
++ * probe that is never answered, still ends in the contact timeout. */
++static void
++test_release_probe_bounded (gconstpointer data)
++{
++  gboolean unanswered = GPOINTER_TO_UINT (data) != 0u;
++  g_autoptr(GError) error = NULL;
++  guint commands[256];
++  Fixture f;
++
++  reach_finger_up_wait (&f, 2u);
++  if (unanswered)
++    {
++      send_probe (&f);
++      ack (&f, 0x36);
++      assert_contact_timeout (&f, "IRQ0200");
++      g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++      fixture_clear (&f);
++      return;
++    }
++  for (guint i = 0; i < GOODIX_ENROLLMENT_RELEASE_PROBE_LIMIT; i++)
++    {
++      send_probe (&f);
++      ack (&f, 0x36);
++      accept_irq (&f, 0x36, 0x0100, 0x003f);
++    }
++  g_assert_false (goodix_enrollment_fpi_usb_binding_release_probe_due (f.binding));
++  memcpy (commands, f.commands, sizeof commands);
++  g_assert_true (goodix_enrollment_fpi_usb_binding_request_release_probe (f.binding, &error));
++  g_assert_no_error (error);
++  g_assert_cmpmem (commands, sizeof commands, f.commands, sizeof f.commands);
++  g_assert_cmpuint (f.commands[0x36], ==, 1u + GOODIX_ENROLLMENT_RELEASE_PROBE_LIMIT);
++  assert_contact_timeout (&f, "IRQ0200");
++  fixture_clear (&f);
++}
++
+ static void
+ test_recovery_stage (gconstpointer data)
+ {
+@@ -1497,6 +1891,34 @@ main (int argc, char **argv)
+                    test_contact_timeout_zero_window);
+   g_test_add_func ("/debian/contact-timeout/inert-between-contacts",
+                    test_contact_timeout_inert_between_contacts);
++  g_test_add_data_func ("/debian/release-probe/finger-already-up-stage-2",
++                        GUINT_TO_POINTER (2u), test_release_probe_finger_already_up);
++  g_test_add_data_func ("/debian/release-probe/finger-already-up-stage-5",
++                        GUINT_TO_POINTER (5u), test_release_probe_finger_already_up);
++  g_test_add_func ("/debian/release-probe/still-down-then-release",
++                   test_release_probe_still_down);
++  g_test_add_data_func ("/debian/release-probe/release-before-probe-ack",
++                        GUINT_TO_POINTER (0u), test_release_probe_race);
++  g_test_add_data_func ("/debian/release-probe/release-before-probe-sample",
++                        GUINT_TO_POINTER (1u), test_release_probe_race);
++  g_test_add_data_func ("/debian/release-probe/late-release-during-rearm",
++                        GUINT_TO_POINTER (0u), test_release_probe_late_release);
++  g_test_add_data_func ("/debian/release-probe/late-release-after-rearm",
++                        GUINT_TO_POINTER (1u), test_release_probe_late_release);
++  g_test_add_data_func ("/debian/release-probe/late-release-after-next-finger",
++                        GUINT_TO_POINTER (2u), test_release_probe_late_release);
++  g_test_add_func ("/debian/release-probe/not-due", test_release_probe_not_due);
++  for (guint scenario = 0; scenario < 6u; scenario++)
++    {
++      g_autofree gchar *path = g_strdup_printf (
++        "/debian/release-probe/rejects/%u", scenario);
++      g_test_add_data_func (path, GUINT_TO_POINTER (scenario),
++                            test_release_probe_rejects);
++    }
++  g_test_add_data_func ("/debian/release-probe/bounded-finger-stays-down",
++                        GUINT_TO_POINTER (0u), test_release_probe_bounded);
++  g_test_add_data_func ("/debian/release-probe/bounded-probe-unanswered",
++                        GUINT_TO_POINTER (1u), test_release_probe_bounded);
+   g_test_add_func ("/enrollment-a0/cancel-before-zero", test_cancel_before_zero);
+   g_test_add_func ("/enrollment-a0/zero-after-terminal", test_zero_after_terminal);
+   for (guint i = 0; i < G_N_ELEMENTS (invalid); i++)
+diff --git a/libfprint-driver/tests/test_goodix_fpimage_device.c b/libfprint-driver/tests/test_goodix_fpimage_device.c
+index 187b460..a2efde6 100644
+--- a/libfprint-driver/tests/test_goodix_fpimage_device.c
++++ b/libfprint-driver/tests/test_goodix_fpimage_device.c
+@@ -3683,6 +3683,34 @@ d279_25_feed_plaintext (GoodixDeviceContext *ctx,
+   d279_25_feed_context_frame (ctx, generation, frame);
+ }
+ 
++/* Debian port: the finger-up never arrives, so the context has to send the
++ * probe on its own timer.  Returns once that OUT is on its way. */
++static void
++debian_wait_for_release_probe (TestFixture         *f,
++                               GoodixFpiUsbBackend *backend)
++{
++  guint64 out_before = goodix_fpi_usb_backend_get_out_submit_count (backend);
++  gint64 start = g_get_monotonic_time ();
++  gint64 deadline = start + TEST_TIMEOUT_MS * 1000;
++
++  g_assert_cmpuint (goodix_fpi_usb_backend_get_out_outstanding (backend), ==,
++                    0u);
++  while (goodix_fpi_usb_backend_get_out_submit_count (backend) == out_before &&
++         !f->done && g_get_monotonic_time () < deadline)
++    {
++      g_main_context_iteration (NULL, FALSE);
++      g_usleep (1000);
++    }
++  g_assert_false (f->done);
++  g_assert_false (goodix_device_context_get_terminal_fence (f->ctx));
++  g_assert_cmpuint (goodix_fpi_usb_backend_get_out_submit_count (backend), ==,
++                    out_before + 1u);
++  g_assert_cmpuint (goodix_fpi_usb_backend_get_out_outstanding (backend), ==,
++                    1u);
++  /* Not at once: an ordinary finger-up has time to arrive first. */
++  g_assert_cmpint (g_get_monotonic_time () - start, >=, 300 * 1000);
++}
++
+ static void
+ test_d279_24_context_first_arm_enrollment_handoff (gconstpointer scenario)
+ {
+@@ -3870,7 +3898,8 @@ test_d279_24_context_first_arm_enrollment_handoff (gconstpointer scenario)
+ 
+           d279_25_complete_and_ack (f->ctx, generation, 0x36);
+           guint contact_case = GPOINTER_TO_UINT (scenario);
+-          if (contact_case >= 100u && stage == contact_case % 100u)
++          if (contact_case >= 100u && contact_case < 1100u &&
++              stage == contact_case % 100u)
+             {
+               guint kind = contact_case / 100u;
+               guint64 out_before = goodix_fpi_usb_backend_get_out_submit_count (backend);
+@@ -4003,7 +4032,53 @@ test_d279_24_context_first_arm_enrollment_handoff (gconstpointer scenario)
+           d279_25_complete_and_ack (f->ctx, generation, 0x20);
+           d279_25_feed_plaintext (f->ctx, generation, auxiliary);
+           d279_25_complete_and_ack (f->ctx, generation, 0x34);
+-          d279_25_feed_context_frame (f->ctx, generation, irq0200);
++          if (contact_case >= 1100u && stage == contact_case % 100u)
++            {
++              /* Debian port: finger-up probe, driven by the context's timer. */
++              guint kind = contact_case / 100u;
++              g_autoptr(GBytes) up = d279_24_build_event (
++                0x36, 0x0100, 0x0000, 0x88);
++              g_autoptr(GBytes) down = d279_24_build_event (
++                0x36, 0x0100, 0x003d, 0x88);
++              guint64 out_before =
++                goodix_fpi_usb_backend_get_out_submit_count (backend);
++
++              if (kind == 12u)
++                {
++                  /* The finger is still down twice, then leaves. */
++                  for (guint probe = 0u; probe < 2u; probe++)
++                    {
++                      debian_wait_for_release_probe (f, backend);
++                      d279_25_complete_and_ack (f->ctx, generation, 0x36);
++                      d279_25_feed_context_frame (f->ctx, generation, down);
++                      g_assert_cmpuint (
++                        goodix_fpi_usb_backend_get_out_outstanding (backend),
++                        ==, 0u);
++                    }
++                  d279_25_feed_context_frame (f->ctx, generation, irq0200);
++                  g_assert_cmpuint (
++                    goodix_fpi_usb_backend_get_out_submit_count (backend), ==,
++                    out_before + 2u +
++                    (stage < GOODIX_SIGFM_ENROLL_REQUIRED_STAGES ? 1u : 0u));
++                }
++              else
++                {
++                  debian_wait_for_release_probe (f, backend);
++                  /* 13: the finger leaves while the probe's OUT is in flight. */
++                  if (kind == 13u)
++                    d279_25_feed_context_frame (f->ctx, generation, irq0200);
++                  d279_25_complete_and_ack (f->ctx, generation, 0x36);
++                  /* 11: it had left before the arm; the sample says so. */
++                  d279_25_feed_context_frame (f->ctx, generation, up);
++                  g_assert_cmpuint (
++                    goodix_fpi_usb_backend_get_out_submit_count (backend), ==,
++                    out_before + 1u +
++                    (stage < GOODIX_SIGFM_ENROLL_REQUIRED_STAGES ? 1u : 0u));
++                }
++              g_assert_false (goodix_device_context_get_terminal_fence (f->ctx));
++            }
++          else
++            d279_25_feed_context_frame (f->ctx, generation, irq0200);
+           if (stage < GOODIX_SIGFM_ENROLL_REQUIRED_STAGES)
+             d279_25_complete_and_ack (f->ctx, generation, 0x32);
+         }
+@@ -4028,9 +4103,17 @@ stage_done:
+   guint case_kind = GPOINTER_TO_UINT (scenario) / 100u;
+   guint recovered = (case_kind == 1u || case_kind == 8u || case_kind == 9u) ? 1u : 0u;
+   guint late = case_kind == 8u || case_kind == 9u ? 1u : 0u;
++  /* Debian port: each probe adds an OUT, its ACK and its sample; a probe
++   * that finds the finger up stands in for the IRQ 0x0200 frame. */
++  guint probes = case_kind == 12u ? 2u :
++                 (case_kind == 11u || case_kind == 13u ? 1u : 0u);
+   g_assert_cmpuint (events_audit.parsed_a0_count, ==,
+                     9u * GOODIX_SIGFM_ENROLL_REQUIRED_STAGES - 1u -
+-                    3u * recovered + late);
++                    3u * recovered + late + 2u * probes -
++                    (case_kind == 11u ? 1u : 0u));
++  g_assert_cmpuint (events_audit.irq0200_count, ==,
++                    GOODIX_SIGFM_ENROLL_REQUIRED_STAGES - recovered -
++                    (case_kind == 11u ? 1u : 0u));
+   g_assert_cmpuint (events_audit.primary_b0_count, ==,
+                     GOODIX_SIGFM_ENROLL_REQUIRED_STAGES);
+   g_assert_cmpuint (events_audit.auxiliary_b0_count, ==,
+@@ -4046,10 +4129,10 @@ stage_done:
+   g_assert_cmpuint (auxiliary_count, ==, GOODIX_SIGFM_ENROLL_REQUIRED_STAGES - recovered);
+   g_assert_cmpuint (binding_audit.graph_ready_submit_count, ==,
+                     6u * GOODIX_SIGFM_ENROLL_REQUIRED_STAGES - 1u -
+-                    2u * recovered);
++                    2u * recovered + probes);
+   g_assert_cmpuint (binding_audit.transaction.committed_after_completion_count,
+                     ==, 6u * GOODIX_SIGFM_ENROLL_REQUIRED_STAGES - 1u -
+-                    2u * recovered);
++                    2u * recovered + probes);
+   g_assert_cmpuint (binding_audit.retry_count, ==, 0u);
+   g_assert_cmpuint (goodix_fpi_usb_backend_get_outstanding (backend), ==, 0u);
+ 
+@@ -4186,7 +4269,9 @@ test_login_series (gconstpointer data)
+   /* Upper digit: terminal attempt; lower: 1 match, 0 no-match, 2 cancel,
+    * 3 malformed protocol. Start after a synthetic secure-session handoff. */
+   guint scenario = GPOINTER_TO_UINT (data) % 100, target = scenario / 10, outcome = scenario % 10;
+-  gboolean identify = GPOINTER_TO_UINT (data) >= 100;
++  gboolean identify = GPOINTER_TO_UINT (data) % 1000 >= 100;
++  /* Debian port: the finger-up never arrives and the context has to probe. */
++  gboolean probe = GPOINTER_TO_UINT (data) >= 1000;
+   g_autoptr(GPtrArray) gallery = g_ptr_array_new ();
+   TestFixture *f = test_fixture_new ();
+   uint16_t samples[GOODIX_CANONICAL_IMAGE_SAMPLE_COUNT];
+@@ -4329,7 +4414,13 @@ test_login_series (gconstpointer data)
+           g_main_context_iteration (NULL, TRUE);
+       d279_25_complete_and_ack (f->ctx, generation, 0x34);
+       g_assert_false (f->done); /* NO MATCH cannot complete before physical up. */
+-      g_autoptr(GBytes) up = d279_24_build_event (0x34, 0x200, 0, 0x120);
++      g_autoptr(GBytes) up = d279_24_build_event (
++        probe ? 0x36 : 0x34, probe ? 0x100 : 0x200, 0, 0x120);
++      if (probe)
++        {
++          debian_wait_for_release_probe (f, backend);
++          d279_25_complete_and_ack (f->ctx, generation, 0x36);
++        }
+       d279_25_feed_context_frame (f->ctx, generation, up);
+       d279_25_complete_and_ack (f->ctx, generation, 0x20);
+       goodix_post_tls_lifecycle_handle_plaintext (post_tls, baseline);
+@@ -4378,6 +4469,16 @@ main (int argc, char **argv)
+ {
+   g_test_init (&argc, &argv, NULL);
+   const guint contact_cases[] = { 102, 104, 119, 120, 202, 302, 402, 502, 602, 702, 802, 902, 1002 };
++  /* Debian port: finger-up probe through the context's own timer. */
++  const guint probe_cases[] = { 1102, 1105, 1100u + GOODIX_SIGFM_ENROLL_REQUIRED_STAGES, 1203, 1303 };
++  const gchar *probe_names[] = { "finger-already-up-stage2", "finger-already-up-stage5",
++    "finger-already-up-terminal", "still-down-then-release", "release-during-probe" };
++  for (guint i = 0; i < G_N_ELEMENTS (probe_cases); i++)
++    {
++      g_autofree gchar *path = g_strdup_printf ("/debian/release-probe/%s", probe_names[i]);
++      g_test_add_data_func (path, GUINT_TO_POINTER (probe_cases[i]),
++                           test_d279_24_context_first_arm_enrollment_handoff);
++    }
+   const gchar *contact_names[] = { "stage2", "intermediate", "near-terminal", "terminal",
+     "cancel-after-zero", "cancel-before-zero", "malformed", "wrong-irq", "reserved", "wrong-control", "late-before-host-result", "late-pending-out32", "out32-error" };
+   for (guint i = 0; i < G_N_ELEMENTS (contact_cases); i++)
+@@ -4390,6 +4491,10 @@ main (int argc, char **argv)
+ 
+   g_test_add_data_func ("/login/identify-second-match", GUINT_TO_POINTER (121), test_login_series);
+   g_test_add_data_func ("/login/identify-third-match", GUINT_TO_POINTER (131), test_login_series);
++  g_test_add_data_func ("/debian/release-probe/identify-finger-already-up",
++                        GUINT_TO_POINTER (1121), test_login_series);
++  g_test_add_data_func ("/debian/release-probe/verify-finger-already-up",
++                        GUINT_TO_POINTER (1021), test_login_series);
+   g_test_add_data_func ("/login/cancel-after-release-before-completion", GUINT_TO_POINTER (14), test_login_series);
+   g_test_add_data_func ("/login/close-between-attempts", GUINT_TO_POINTER (10), test_login_series);
+   g_test_add_data_func ("/login/no-match-then-match", GUINT_TO_POINTER (21), test_login_series);
+diff --git a/libfprint-driver/tests/test_goodix_post_tls_lifecycle.c b/libfprint-driver/tests/test_goodix_post_tls_lifecycle.c
+index d43908b..da98342 100644
+--- a/libfprint-driver/tests/test_goodix_post_tls_lifecycle.c
++++ b/libfprint-driver/tests/test_goodix_post_tls_lifecycle.c
+@@ -35,6 +35,7 @@ typedef struct
+   gboolean stop_before_second_finger;
+   gboolean stop_before_first_arm_ack;
+   gboolean stop_before_release;
++  guint release_scenario;
+   const guint16 *baseline_flag_sequence;
+   guint64 generation;
+   uint16_t expected[GOODIX_CANONICAL_IMAGE_SAMPLE_COUNT];
+@@ -513,6 +514,117 @@ build_image (Fixture *fixture)
+   return g_byte_array_free_to_bytes (g_steal_pointer (&bytes));
+ }
+ 
++/* Debian port: how the finger-up of the first acquisition is learned. */
++enum
++{
++  RELEASE_BY_IRQ = 0,
++  RELEASE_PROBE_UP,
++  RELEASE_PROBE_DOWN_THEN_IRQ,
++  RELEASE_IRQ_BEFORE_PROBE_ACK,
++  RELEASE_IRQ_BEFORE_PROBE_SAMPLE,
++  RELEASE_PROBE_UP_THEN_LATE_IRQ,
++};
++
++/* The probe is the FDT scan with the base table of the finger-down arm. */
++static void
++probe_body (guint8 body[14])
++{
++  body[0] = 0x09;
++  body[1] = 0x01;
++  for (guint channel = 0; channel < 6u; channel++)
++    {
++      body[2u + channel * 2u] = 0x80;
++      body[3u + channel * 2u] = (guint8) (0xa0u + channel);
++    }
++}
++
++static void
++send_release_probe (Fixture *fixture)
++{
++  guint commands = fixture->audit.command_count;
++
++  g_assert_true (goodix_post_tls_lifecycle_release_probe_due (
++    fixture->lifecycle));
++  goodix_post_tls_lifecycle_release_probe (fixture->lifecycle);
++  g_assert_cmpuint (fixture->audit.command_count, ==, commands + 1u);
++  g_assert_cmpuint (g_queue_get_length (fixture->out), ==, 1u);
++  /* One probe at a time. */
++  g_assert_false (goodix_post_tls_lifecycle_release_probe_due (
++    fixture->lifecycle));
++  goodix_post_tls_lifecycle_release_probe (fixture->lifecycle);
++  g_assert_cmpuint (fixture->audit.command_count, ==, commands + 1u);
++  g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (fixture->lifecycle),
++                   ==, GOODIX_POST_TLS_PHASE_RELEASE_IRQ200);
++}
++
++static void
++run_release_probe_scenario (Fixture *fixture,
++                            GBytes  *release,
++                            guint    fragmentation)
++{
++  guint8 probe[14];
++  g_autoptr(GBytes) ack36 = build_ack (0x36);
++  /* Same raw words as the release event: same fresh base table. */
++  g_autoptr(GBytes) up = build_event (0x36, 0x0100, 0x0000, 0x0120);
++  g_autoptr(GBytes) other = build_event (0x36, 0x0100, 0x0000, 0x0140);
++  g_autoptr(GBytes) down = build_event (0x36, 0x0100, 0x003d, 0x0180);
++
++  probe_body (probe);
++  switch (fixture->release_scenario)
++    {
++    case RELEASE_PROBE_UP:
++    case RELEASE_PROBE_UP_THEN_LATE_IRQ:
++      send_release_probe (fixture);
++      complete_command (fixture, 0x36, probe, sizeof probe);
++      feed_frame (fixture, ack36, fragmentation);
++      g_assert_true (g_queue_is_empty (fixture->out));
++      feed_frame (fixture, up, fragmentation);
++      g_assert_cmpuint (fixture->audit.irq0200_count, ==, 0u);
++      break;
++    case RELEASE_PROBE_DOWN_THEN_IRQ:
++      for (guint i = 0; i < 2u; i++)
++        {
++          send_release_probe (fixture);
++          complete_command (fixture, 0x36, probe, sizeof probe);
++          feed_frame (fixture, ack36, fragmentation);
++          feed_frame (fixture, down, fragmentation);
++          /* Still down: nothing is sent, the wait and the probe go on. */
++          g_assert_true (g_queue_is_empty (fixture->out));
++          g_assert_cmpint (
++            goodix_post_tls_lifecycle_get_phase (fixture->lifecycle), ==,
++            GOODIX_POST_TLS_PHASE_RELEASE_IRQ200);
++          g_assert_true (goodix_post_tls_lifecycle_release_probe_due (
++            fixture->lifecycle));
++        }
++      feed_frame (fixture, release, fragmentation);
++      g_assert_cmpuint (fixture->audit.irq0200_count, ==, 1u);
++      break;
++    case RELEASE_IRQ_BEFORE_PROBE_ACK:
++    case RELEASE_IRQ_BEFORE_PROBE_SAMPLE:
++      send_release_probe (fixture);
++      if (fixture->release_scenario == RELEASE_IRQ_BEFORE_PROBE_ACK)
++        feed_frame (fixture, release, fragmentation);
++      complete_command (fixture, 0x36, probe, sizeof probe);
++      feed_frame (fixture, ack36, fragmentation);
++      if (fixture->release_scenario == RELEASE_IRQ_BEFORE_PROBE_SAMPLE)
++        feed_frame (fixture, release, fragmentation);
++      /* The release is known, but the probe's sample is still owed. */
++      g_assert_cmpuint (fixture->audit.irq0200_count, ==, 1u);
++      g_assert_true (g_queue_is_empty (fixture->out));
++      g_assert_cmpint (
++        goodix_post_tls_lifecycle_get_phase (fixture->lifecycle), ==,
++        GOODIX_POST_TLS_PHASE_RELEASE_IRQ200);
++      g_assert_false (goodix_post_tls_lifecycle_release_probe_due (
++        fixture->lifecycle));
++      /* The base table stays the one of the genuine release. */
++      feed_frame (fixture, other, fragmentation);
++      break;
++    default:
++      g_assert_not_reached ();
++    }
++  g_assert_cmpuint (fixture->terminal_count, ==, 0u);
++}
++
+ static void
+ run_full_trace (Fixture *fixture,
+                 guint    fragmentation)
+@@ -642,11 +754,23 @@ run_full_trace (Fixture *fixture,
+     return;
+   g_clear_pointer (&event, g_bytes_unref);
+   event = build_event (0x34, 0x0200, 0x0000, 0x0120);
+-  feed_frame (fixture, event, fragmentation);
++  if (fixture->release_scenario == RELEASE_BY_IRQ)
++    feed_frame (fixture, event, fragmentation);
++  else
++    run_release_probe_scenario (fixture, event, fragmentation);
+   complete_command (fixture, 0x20, cmd01, sizeof cmd01);
+   g_clear_pointer (&ack, g_bytes_unref);
+   ack = build_ack (0x20);
+   feed_frame (fixture, ack, fragmentation);
++  if (fixture->release_scenario == RELEASE_PROBE_UP_THEN_LATE_IRQ)
++    {
++      /* The armed 0x34 reports after all: dropped, the tail is unaffected. */
++      feed_frame (fixture, event, fragmentation);
++      g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (fixture->lifecycle),
++                       ==, GOODIX_POST_TLS_PHASE_RELEASE_B0);
++      g_assert_true (g_queue_is_empty (fixture->out));
++      g_assert_cmpuint (fixture->terminal_count, ==, 0u);
++    }
+   goodix_post_tls_lifecycle_handle_plaintext (fixture->lifecycle, auxiliary);
+   complete_command (fixture, 0x50, cmd01, sizeof cmd01);
+   g_clear_pointer (&ack, g_bytes_unref);
+@@ -930,6 +1054,195 @@ test_release_timeout_inert_after_release (void)
+   fixture_free (fixture);
+ }
+ 
++/* Debian port: the finger-up probe.  The two-acquisition profile checks the
++ * fresh base table too: run_full_trace() expects it in the second arm. */
++static void
++test_release_probe (gconstpointer data)
++{
++  guint scenario = GPOINTER_TO_UINT (data);
++  guint probes = scenario == RELEASE_PROBE_DOWN_THEN_IRQ ? 2u : 1u;
++  gboolean by_sample = scenario == RELEASE_PROBE_UP ||
++                       scenario == RELEASE_PROBE_UP_THEN_LATE_IRQ;
++
++  for (guint fragmentation = 0; fragmentation < 2u; fragmentation++)
++    {
++      Fixture *single = fixture_new_for_profile (
++        GOODIX_POST_TLS_CAPTURE_PROFILE_SINGLE_ACQUISITION);
++      Fixture *twice = fixture_new ();
++
++      single->release_scenario = scenario;
++      run_full_trace (single, fragmentation);
++      g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (single->lifecycle),
++                       ==, GOODIX_POST_TLS_PHASE_STOP);
++      g_assert_null (goodix_post_tls_lifecycle_get_error (single->lifecycle));
++      g_assert_cmpuint (single->terminal_count, ==, 0u);
++      g_assert_cmpuint (single->image_count, ==, 1u);
++      g_assert_cmpuint (single->release_tail_count, ==, 1u);
++      g_assert_cmpuint (single->audit.irq0200_count, ==, by_sample ? 0u : 1u);
++      g_assert_cmpuint (single->audit.fresh_down_table_count, ==, 1u);
++      g_assert_cmpuint (single->audit.post_up_0x20_count, ==, 1u);
++      g_assert_cmpuint (single->audit.release_timeout_count, ==, 0u);
++      g_assert_false (goodix_post_tls_lifecycle_release_probe_due (
++        single->lifecycle));
++      g_assert_false (goodix_post_tls_lifecycle_release_timeout (
++        single->lifecycle));
++      fixture_free (single);
++
++      twice->release_scenario = scenario;
++      run_full_trace (twice, fragmentation);
++      g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (twice->lifecycle),
++                       ==, GOODIX_POST_TLS_PHASE_STOP);
++      g_assert_null (goodix_post_tls_lifecycle_get_error (twice->lifecycle));
++      g_assert_cmpuint (twice->terminal_count, ==, 0u);
++      g_assert_cmpuint (twice->image_count, ==, 2u);
++      g_assert_cmpuint (twice->release_tail_count, ==, 1u);
++      g_assert_cmpuint (twice->audit.command_count, ==, 15u + probes);
++      g_assert_cmpuint (twice->audit.ack_count, ==, 14u + probes);
++      fixture_free (twice);
++    }
++}
++
++static Fixture *
++fixture_at_release_wait (void)
++{
++  Fixture *fixture = fixture_new_for_profile (
++    GOODIX_POST_TLS_CAPTURE_PROFILE_SINGLE_ACQUISITION);
++
++  g_assert_false (goodix_post_tls_lifecycle_release_probe_due (
++    fixture->lifecycle));
++  goodix_post_tls_lifecycle_release_probe (fixture->lifecycle);
++  g_assert_true (g_queue_is_empty (fixture->out));
++  fixture->stop_before_release = TRUE;
++  run_full_trace (fixture, 0u);
++  g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (fixture->lifecycle),
++                   ==, GOODIX_POST_TLS_PHASE_RELEASE_IRQ200);
++  return fixture;
++}
++
++static void
++assert_release_probe_failed (Fixture *fixture)
++{
++  g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (fixture->lifecycle),
++                   ==, GOODIX_POST_TLS_PHASE_TERMINAL);
++  g_assert_nonnull (goodix_post_tls_lifecycle_get_error (fixture->lifecycle));
++  g_assert_cmpuint (fixture->terminal_count, ==, 1u);
++  g_assert_cmpuint (fixture->release_tail_count, ==, 0u);
++  g_assert_cmpuint (fixture->audit.retry_count, ==, 0u);
++  g_assert_cmpuint (fixture->audit.persistent_device_write_count, ==, 0u);
++  g_assert_false (goodix_post_tls_lifecycle_release_probe_due (
++    fixture->lifecycle));
++  g_assert_true (goodix_fpi_usb_backend_is_drained (fixture->backend));
++}
++
++/* Anything but the probe's own ACK and sample, or one release, fails closed. */
++static void
++test_release_probe_rejects (gconstpointer data)
++{
++  guint scenario = GPOINTER_TO_UINT (data);
++  Fixture *fixture = fixture_at_release_wait ();
++  guint8 probe[14];
++  g_autoptr(GBytes) ack36 = build_ack (0x36);
++  g_autoptr(GBytes) ack34 = build_ack (0x34);
++  g_autoptr(GBytes) release = build_event (0x34, 0x0200, 0x0000, 0x0120);
++  g_autoptr(GBytes) reserved = build_event (0x36, 0x0100, 0x0040, 0x0120);
++  g_autoptr(GBytes) wrong_irq = build_event (0x36, 0x0002, 0x0000, 0x0120);
++  g_autoptr(GBytes) touched_release = build_event (0x34, 0x0200, 0x0001, 0x0120);
++  g_autoptr(GBytes) up = build_event (0x36, 0x0100, 0x0000, 0x0120);
++
++  probe_body (probe);
++  send_release_probe (fixture);
++  complete_command (fixture, 0x36, probe, sizeof probe);
++  switch (scenario)
++    {
++    case 0u: /* an ACK for another command */
++      feed_frame (fixture, ack34, 0u);
++      break;
++    case 1u: /* a sample where the ACK is owed */
++      feed_frame (fixture, up, 0u);
++      break;
++    case 2u: /* reserved flag bits in the sample */
++      feed_frame (fixture, ack36, 0u);
++      feed_frame (fixture, reserved, 0u);
++      break;
++    case 3u: /* not an FDT sample */
++      feed_frame (fixture, ack36, 0u);
++      feed_frame (fixture, wrong_irq, 0u);
++      break;
++    case 4u: /* two releases during one probe */
++      feed_frame (fixture, release, 0u);
++      g_assert_cmpuint (fixture->terminal_count, ==, 0u);
++      feed_frame (fixture, release, 0u);
++      break;
++    case 5u: /* a release that still reports touch channels */
++      feed_frame (fixture, touched_release, 0u);
++      break;
++    case 6u: /* two late releases after a probe-detected finger-up */
++      feed_frame (fixture, ack36, 0u);
++      feed_frame (fixture, up, 0u);
++      g_assert_cmpint (goodix_post_tls_lifecycle_get_phase (fixture->lifecycle),
++                       ==, GOODIX_POST_TLS_PHASE_RELEASE_20);
++      {
++        static const guint8 cmd01[] = { 0x01, 0x00 };
++        complete_command (fixture, 0x20, cmd01, sizeof cmd01);
++      }
++      feed_frame (fixture, release, 0u);
++      g_assert_cmpuint (fixture->terminal_count, ==, 0u);
++      feed_frame (fixture, release, 0u);
++      break;
++    case 7u: /* a second ACK */
++      feed_frame (fixture, ack36, 0u);
++      feed_frame (fixture, ack36, 0u);
++      break;
++    default:
++      g_assert_not_reached ();
++    }
++  assert_release_probe_failed (fixture);
++  fixture_free (fixture);
++}
++
++/* The probe never replaces the deadline: a finger that stays down, or a
++ * probe that is never answered, still ends in the release timeout. */
++static void
++test_release_probe_bounded (void)
++{
++  Fixture *fixture = fixture_at_release_wait ();
++  guint8 probe[14];
++  g_autoptr(GBytes) ack36 = build_ack (0x36);
++  g_autoptr(GBytes) down = build_event (0x36, 0x0100, 0x003f, 0x0180);
++  const GError *error;
++
++  probe_body (probe);
++  for (guint i = 0; i < GOODIX_POST_TLS_RELEASE_PROBE_LIMIT; i++)
++    {
++      send_release_probe (fixture);
++      complete_command (fixture, 0x36, probe, sizeof probe);
++      feed_frame (fixture, ack36, 0u);
++      feed_frame (fixture, down, 0u);
++    }
++  g_assert_false (goodix_post_tls_lifecycle_release_probe_due (
++    fixture->lifecycle));
++  goodix_post_tls_lifecycle_release_probe (fixture->lifecycle);
++  g_assert_true (g_queue_is_empty (fixture->out));
++  g_assert_cmpuint (fixture->terminal_count, ==, 0u);
++  g_assert_true (goodix_post_tls_lifecycle_release_timeout (
++    fixture->lifecycle));
++  error = goodix_post_tls_lifecycle_get_error (fixture->lifecycle);
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
++  assert_release_probe_failed (fixture);
++  fixture_free (fixture);
++
++  fixture = fixture_at_release_wait ();
++  send_release_probe (fixture);
++  complete_command (fixture, 0x36, probe, sizeof probe);
++  feed_frame (fixture, ack36, 0u);
++  g_assert_true (goodix_post_tls_lifecycle_release_timeout (
++    fixture->lifecycle));
++  error = goodix_post_tls_lifecycle_get_error (fixture->lifecycle);
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
++  assert_release_probe_failed (fixture);
++  fixture_free (fixture);
++}
++
+ static void
+ test_zero_seed_reserved_duplicate_and_malformed_fail (void)
+ {
+@@ -2228,6 +2541,28 @@ main (int argc, char **argv)
+                    test_release_timeout_fails_cleanly);
+   g_test_add_func ("/debian/release-timeout-inert-after-release",
+                    test_release_timeout_inert_after_release);
++  g_test_add_data_func ("/debian/release-probe/finger-already-up",
++                        GUINT_TO_POINTER (RELEASE_PROBE_UP), test_release_probe);
++  g_test_add_data_func ("/debian/release-probe/still-down-then-release",
++                        GUINT_TO_POINTER (RELEASE_PROBE_DOWN_THEN_IRQ),
++                        test_release_probe);
++  g_test_add_data_func ("/debian/release-probe/release-before-probe-ack",
++                        GUINT_TO_POINTER (RELEASE_IRQ_BEFORE_PROBE_ACK),
++                        test_release_probe);
++  g_test_add_data_func ("/debian/release-probe/release-before-probe-sample",
++                        GUINT_TO_POINTER (RELEASE_IRQ_BEFORE_PROBE_SAMPLE),
++                        test_release_probe);
++  g_test_add_data_func ("/debian/release-probe/late-release-dropped-once",
++                        GUINT_TO_POINTER (RELEASE_PROBE_UP_THEN_LATE_IRQ),
++                        test_release_probe);
++  for (guint scenario = 0; scenario < 8u; scenario++)
++    {
++      g_autofree gchar *path = g_strdup_printf (
++        "/debian/release-probe/rejects/%u", scenario);
++      g_test_add_data_func (path, GUINT_TO_POINTER (scenario),
++                            test_release_probe_rejects);
++    }
++  g_test_add_func ("/debian/release-probe/bounded", test_release_probe_bounded);
+   g_test_add_func ("/p3/zero-seed-timeout-fails-cleanly",
+                    test_zero_seed_timeout_fails_cleanly);
+   g_test_add_func ("/p3/zero-seed-reserved-duplicate-malformed-fail",

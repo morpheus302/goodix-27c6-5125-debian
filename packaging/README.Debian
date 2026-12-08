@@ -1,0 +1,33 @@
+goodix-27c6-5125 for Debian
+===========================
+
+This package is a Debian port of https://github.com/sorguido/goodix-27c6-5125
+(upstream targets Fedora KDE). The driver is upstream's, with the patches
+shipped in /usr/share/doc/goodix-27c6-5125/patches/ applied at build time
+(bounded finger-release and enrollment-contact waits, a touch-state probe
+when the finger-up event does not arrive, extra journal traces).
+The host integration differs:
+
+ * The Goodix-enabled libfprint lives in a private directory,
+   /usr/lib/<multiarch>/goodix-27c6-5125/. The system libfprint-2-2 package
+   is not modified.
+ * The stock fprintd loads it through the systemd drop-in
+   /usr/lib/systemd/system/fprintd.service.d/90-goodix-27c6-5125.conf
+   (LD_LIBRARY_PATH). Only fprintd is affected.
+ * The host pairing state lives in /var/lib/fprint/goodix-5125-state-v2
+   (root:root, 0700). It is created empty; the driver pairs the reader on the
+   first fingerprint action. It is kept on remove and purge.
+ * No SELinux or Plasma Login integration: on Debian, PAM is configured with
+   the stock libpam-fprintd profile:  pam-auth-update --enable fprintd
+ * A dpkg trigger re-checks the private library against /usr/libexec/fprintd
+   every time fprintd is upgraded. Rebuild the package if it reports an ABI
+   mismatch.
+
+Diagnostics: sudo goodix-5125-check
+Journal:     journalctl -u fprintd -b -o short-precise | grep -E 'GOODIX_|error'
+             GOODIX_ENROLL_STEP traces each enrollment step (step= accepted,
+             next= awaited); GOODIX_RELEASE traces the finger release after a
+             verify/identify capture. PROBE_* steps and event=probe lines show
+             the touch-state probe sent when the finger-up event is late. A
+             TIMEOUT line names the step that never came.
+Enrollment:  fprintd-enroll, then fprintd-verify

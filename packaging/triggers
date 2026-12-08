@@ -1,0 +1,2 @@
+# Re-check the private libfprint ABI whenever fprintd is upgraded.
+interest-noawait /usr/libexec/fprintd

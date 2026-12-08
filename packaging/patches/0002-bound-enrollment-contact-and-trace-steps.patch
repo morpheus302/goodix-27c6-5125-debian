@@ -1,0 +1,566 @@
+Description: Bound each enrollment contact and trace every enrollment step
+ Between an accepted finger-down (IRQ2) and the next armed finger-down wait,
+ the enrollment graph runs: primary image, 0x34, auxiliary scan (0x36, IRQ
+ 0x0100, 0x20, auxiliary B0), 0x34, finger-up (IRQ 0x0200), then the 0x32
+ rearm.  No deadline covered that window and almost none of it was logged.
+ On a Huawei NBD-WXX9 the enrollment froze between two stages with
+ enroll_stages=N enroll_contacts=N enroll_rearm32=N-1: stage N delivered,
+ its rearm never sent, and no message until the user cancelled.
+ .
+ The device context now arms an 8 s watchdog at every accepted finger-down.
+ It is inert while the graph waits for the next finger (including during an
+ IRQ0080 rearm).  If the contact has not finished when it expires, the event
+ graph fails closed (G_IO_ERROR_TIMED_OUT naming the awaited step) and the
+ context takes its ordinary terminal path: no retry, reopen or device write.
+ .
+ GOODIX_ENROLL_STEP journal lines record each accepted step with the touch
+ flags of IRQ events, the step awaited next, the stage and retry counters and
+ the time since finger-down.  ZERO_SAMPLE_DEFERRED shows a zero-mask next
+ sample held back by the framework state, and GOODIX_ENROLL_WATCHDOG adds the
+ framework state and USB counters at expiry.  The last line before a stall
+ names the exact wait.
+Author: Debian port of goodix-27c6-5125
+Forwarded: no
+Last-Update: 2026-12-08
+---
+diff --git a/libfprint-driver/goodix_enrollment_fpi_usb_binding.c b/libfprint-driver/goodix_enrollment_fpi_usb_binding.c
+index 2dc35a2..f7c3e08 100644
+--- a/libfprint-driver/goodix_enrollment_fpi_usb_binding.c
++++ b/libfprint-driver/goodix_enrollment_fpi_usb_binding.c
+@@ -380,6 +380,15 @@ goodix_enrollment_fpi_usb_binding_request_zero_sample (
+   return submit_if_graph_ready (binding, error);
+ }
+ 
++gboolean
++goodix_enrollment_fpi_usb_binding_contact_timeout (
++  GoodixEnrollmentFpiUsbBinding *binding, GError **error)
++{
++  return binding != NULL && binding->terminal_error == NULL &&
++         goodix_enrollment_post_tls_events_contact_timeout (binding->events,
++                                                            error);
++}
++
+ gboolean
+ goodix_enrollment_fpi_usb_binding_is_complete (
+   const GoodixEnrollmentFpiUsbBinding *binding)
+diff --git a/libfprint-driver/goodix_enrollment_fpi_usb_binding.h b/libfprint-driver/goodix_enrollment_fpi_usb_binding.h
+index cec05ec..ead2a2e 100644
+--- a/libfprint-driver/goodix_enrollment_fpi_usb_binding.h
++++ b/libfprint-driver/goodix_enrollment_fpi_usb_binding.h
+@@ -92,6 +92,12 @@ const GoodixZeroMaskRecoveryAudit *goodix_enrollment_fpi_usb_binding_zero_audit
+ gboolean goodix_enrollment_fpi_usb_binding_request_zero_sample (
+   GoodixEnrollmentFpiUsbBinding *binding, GError **error);
+ 
++/* Debian port: host deadline for the current contact.  TRUE means the event
++ * graph failed closed with @error set; the owner must then fence the context,
++ * which cancels this binding and the USB backend as for any cancellation. */
++gboolean goodix_enrollment_fpi_usb_binding_contact_timeout (
++  GoodixEnrollmentFpiUsbBinding *binding, GError **error);
++
+ G_END_DECLS
+ 
+ #endif
+diff --git a/libfprint-driver/goodix_enrollment_post_tls_events.c b/libfprint-driver/goodix_enrollment_post_tls_events.c
+index a4a7ba3..a6fe3f9 100644
+--- a/libfprint-driver/goodix_enrollment_post_tls_events.c
++++ b/libfprint-driver/goodix_enrollment_post_tls_events.c
+@@ -37,6 +37,8 @@ struct _GoodixEnrollmentPostTlsEvents
+    * exception. Its command and material are separate from stage transitions. */
+   GoodixEnrollmentEvent irq80_rearm_event;
+   GoodixEnrollmentPreparedCommand irq80_rearm;
++  /* Diagnostics only: start of the current contact (accepted IRQ2). */
++  gint64 contact_started_us;
+ };
+ 
+ static void
+@@ -266,6 +268,44 @@ is_unusable_zero_contact (const GoodixA0Message *message)
+   return TRUE;
+ }
+ 
++/* Debian port diagnostics: one journal line per accepted enrollment step,
++ * with the step the graph waits for next.  The last line before a stall names
++ * the exact wait.  Never affects acceptance. */
++static guint
++contact_elapsed_ms (const GoodixEnrollmentPostTlsEvents *events)
++{
++  gint64 elapsed;
++
++  if (events->contact_started_us <= 0)
++    return 0u;
++  elapsed = (g_get_monotonic_time () - events->contact_started_us) / 1000;
++  if (elapsed <= 0)
++    return 0u;
++  return elapsed > (gint64) G_MAXUINT ? G_MAXUINT : (guint) elapsed;
++}
++
++static void
++trace_step (const GoodixEnrollmentPostTlsEvents *events,
++            const gchar                         *step,
++            gboolean                             has_flags,
++            guint16                              flags)
++{
++  const GoodixEnrollmentModelAudit *p =
++    &events->audit->lifecycle.plan.pipeline.protocol;
++  gchar flags_text[16] = "-";
++
++  if (has_flags)
++    g_snprintf (flags_text, sizeof flags_text, "0x%04x", flags);
++  g_message ("GOODIX_ENROLL_STEP contact=%u step=%s flags=%s next=%s "
++             "awaiting_framework=%u stages=%u retries=%u elapsed_ms=%u",
++             events->audit->irq2_count, step, flags_text,
++             goodix_enrollment_event_name (
++               goodix_enrollment_post_tls_events_get_expected_event (events)),
++             (guint) events->zero.awaiting_sample_request,
++             p->completed_stage_count, p->retry_stage_count,
++             contact_elapsed_ms (events));
++}
++
+ void
+ goodix_enrollment_post_tls_events_enable_zero_recovery (
+   GoodixEnrollmentPostTlsEvents *events)
+@@ -434,6 +474,8 @@ goodix_enrollment_post_tls_events_handle_a0 (
+   guint16 touch_flags = 0u;
+   gboolean accepted = FALSE;
+   gboolean frame_matches_expected = FALSE;
++  const gchar *step = NULL;
++  gboolean step_has_flags = FALSE;
+ 
+   if (events == NULL || frame == NULL)
+     return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_ARGUMENT,
+@@ -442,6 +484,7 @@ goodix_enrollment_post_tls_events_handle_a0 (
+     return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_STATE,
+                         "post-TLS event adapter is terminal", error);
+   expected = goodix_enrollment_post_tls_events_get_expected_event (events);
++  step = goodix_enrollment_event_name (expected);
+   if (expected == GOODIX_ENROLLMENT_EVENT_NAV)
+     {
+       if (!parse_nav_no_check (frame))
+@@ -526,8 +569,10 @@ goodix_enrollment_post_tls_events_handle_a0 (
+       frame_matches_expected = TRUE;
+       accepted = goodix_enrollment_lifecycle_adapter_observe (
+         events->lifecycle, expected, NULL, 0u, raw, 12u, touch_flags, error);
++      step_has_flags = TRUE;
+       if (accepted)
+         {
++          events->contact_started_us = g_get_monotonic_time ();
+           events->zero.stale_window_open = FALSE;
+           events->zero.late_seen = FALSE;
+           events->audit->irq2_count++;
+@@ -550,6 +595,9 @@ goodix_enrollment_post_tls_events_handle_a0 (
+           p->observed_primary_stage_count == p->completed_stage_count + p->retry_stage_count + 1u)
+         {
+           frame_matches_expected = TRUE;
++          step = goodix_enrollment_event_name (
++            GOODIX_ENROLLMENT_EVENT_ZERO_MASK_RECOVERY);
++          step_has_flags = TRUE;
+           accepted = goodix_enrollment_lifecycle_adapter_observe (
+             events->lifecycle, GOODIX_ENROLLMENT_EVENT_ZERO_MASK_RECOVERY,
+             NULL, 0u, body + 4u, 12u, 0u, error);
+@@ -590,6 +638,7 @@ goodix_enrollment_post_tls_events_handle_a0 (
+                       GOODIX_FDT_FLAGS_CONTACT_SAMPLE, &touch_flags, &raw))
+     {
+       frame_matches_expected = TRUE;
++      step_has_flags = TRUE;
+       accepted = goodix_enrollment_lifecycle_adapter_observe (
+         events->lifecycle, expected, NULL, 0u, NULL, 0u, 0u, error);
+       if (accepted)
+@@ -600,6 +649,7 @@ goodix_enrollment_post_tls_events_handle_a0 (
+                       GOODIX_FDT_FLAGS_FINGER_UP, &touch_flags, &raw))
+     {
+       frame_matches_expected = TRUE;
++      step_has_flags = TRUE;
+       accepted = goodix_enrollment_lifecycle_adapter_observe (
+         events->lifecycle, expected, NULL, 0u, raw, 12u, touch_flags, error);
+       if (accepted)
+@@ -656,6 +706,7 @@ out:
+     return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_EVENT,
+                         "A0 frame does not match the expected enrollment event",
+                         error);
++  trace_step (events, step, step_has_flags, touch_flags);
+   return TRUE;
+ }
+ 
+@@ -675,6 +726,8 @@ goodix_enrollment_post_tls_events_handle_primary_samples (
+     return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_EVENT,
+                         "primary B0 samples are unexpected", error);
+   events->audit->primary_b0_count++;
++  trace_step (events, goodix_enrollment_event_name (
++                GOODIX_ENROLLMENT_EVENT_PRIMARY_B0), FALSE, 0u);
+   return TRUE;
+ }
+ 
+@@ -692,6 +745,8 @@ goodix_enrollment_post_tls_events_handle_auxiliary_b0 (
+     return events_fail (events, GOODIX_ENROLLMENT_POST_TLS_ERROR_EVENT,
+                         "auxiliary B0 is unexpected", error);
+   events->audit->auxiliary_b0_count++;
++  trace_step (events, goodix_enrollment_event_name (
++                GOODIX_ENROLLMENT_EVENT_AUXILIARY_B0), FALSE, 0u);
+   return TRUE;
+ }
+ 
+@@ -846,6 +901,51 @@ goodix_enrollment_post_tls_events_commit (
+       g_message ("GOODIX_ZERO_MASK_RECOVERY event=rearm REARM32_COUNT=%u HIDDEN_RETRY=0",
+                  events->zero.rearm32_count);
+     }
++  trace_step (events, goodix_enrollment_event_name (command_event), FALSE, 0u);
++  return TRUE;
++}
++
++gboolean
++goodix_enrollment_post_tls_events_contact_in_progress (
++  const GoodixEnrollmentPostTlsEvents *events)
++{
++  GoodixEnrollmentEvent expected;
++
++  if (events == NULL || events->failed)
++    return FALSE;
++  /* The stage graph itself: an IRQ0080 rearm overlay is still an IRQ2 wait,
++   * and a complete graph expects nothing. */
++  expected = goodix_enrollment_lifecycle_adapter_get_expected_event (
++    events->lifecycle);
++  return expected != GOODIX_ENROLLMENT_EVENT_NONE &&
++         expected != GOODIX_ENROLLMENT_EVENT_IRQ2;
++}
++
++gboolean
++goodix_enrollment_post_tls_events_contact_timeout (
++  GoodixEnrollmentPostTlsEvents *events, GError **error)
++{
++  GoodixEnrollmentEvent waiting;
++  gboolean awaiting_framework;
++
++  if (!goodix_enrollment_post_tls_events_contact_in_progress (events))
++    return FALSE;
++  waiting = goodix_enrollment_post_tls_events_get_expected_event (events);
++  awaiting_framework = events->zero.awaiting_sample_request;
++  trace_step (events, "TIMEOUT", FALSE, 0u);
++  g_set_error (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
++               "Goodix enrollment contact %u did not finish (waiting for %s%s); "
++               "lift the finger fully after each touch and start again",
++               events->audit->irq2_count,
++               goodix_enrollment_event_name (waiting),
++               awaiting_framework ? ", framework not ready" : "");
++  /* Fail closed without counting a rejected inbound frame: none arrived. */
++  events->failed = TRUE;
++  events->irq80_rearm_event = GOODIX_ENROLLMENT_EVENT_NONE;
++  goodix_enrollment_prepared_command_clear (&events->irq80_rearm);
++  goodix_enrollment_post_tls_events_close_zero_window (events);
++  events->audit->failed = TRUE;
++  clear_pending (events->b0_pending);
+   return TRUE;
+ }
+ 
+diff --git a/libfprint-driver/goodix_enrollment_post_tls_events.h b/libfprint-driver/goodix_enrollment_post_tls_events.h
+index a389bff..65cf564 100644
+--- a/libfprint-driver/goodix_enrollment_post_tls_events.h
++++ b/libfprint-driver/goodix_enrollment_post_tls_events.h
+@@ -141,6 +141,18 @@ gboolean goodix_enrollment_post_tls_events_consume_stale_release (
+ gboolean goodix_enrollment_post_tls_events_is_failed (
+   const GoodixEnrollmentPostTlsEvents *events);
+ 
++/* Debian port: bounded enrollment contact.  Between an accepted finger-down
++ * (IRQ2) and the next armed finger-down wait, the stage graph must advance:
++ * primary image, auxiliary scan, finger-up (IRQ 0x0200) and the 0x32 rearm.
++ * Nothing bounded that window, so a step that never came (typically the
++ * finger-up event) froze the enrollment between two stages.  The host deadline
++ * fails closed; it never retries, reopens or writes to the device. */
++#define GOODIX_ENROLLMENT_CONTACT_DEADLINE_SECONDS 8u
++gboolean goodix_enrollment_post_tls_events_contact_in_progress (
++  const GoodixEnrollmentPostTlsEvents *events);
++gboolean goodix_enrollment_post_tls_events_contact_timeout (
++  GoodixEnrollmentPostTlsEvents *events, GError **error);
++
+ G_END_DECLS
+ 
+ #endif
+diff --git a/libfprint-driver/goodix_fpimage_device.c b/libfprint-driver/goodix_fpimage_device.c
+index 79c50ca..55370e0 100644
+--- a/libfprint-driver/goodix_fpimage_device.c
++++ b/libfprint-driver/goodix_fpimage_device.c
+@@ -96,6 +96,8 @@ struct _GoodixDeviceContext
+   guint                      login_deadline;
+   guint                      release_watchdog;
+   guint64                    release_watchdog_generation;
++  guint                      enroll_watchdog;
++  guint64                    enroll_watchdog_generation;
+   gboolean                   operator_epoch;
+   GoodixPreSessionRxSyncAudit pre_session_rx_sync_audit;
+   gint64                      pre_session_rx_sync_started_us;
+@@ -241,6 +243,8 @@ static void login_ready (GoodixPostTlsLifecycle *lifecycle, gpointer data);
+ static gboolean login_close_idle (gpointer data);
+ static gboolean login_deadline (gpointer data);
+ static void release_watchdog_arm (GoodixDeviceContext *ctx);
++static void enroll_watchdog_arm (GoodixDeviceContext *ctx);
++static const gchar *framework_state_name (FpiImageDeviceState state);
+ static void login_maybe_report_release (GoodixDeviceContext *ctx);
+ 
+ static gboolean
+@@ -1563,6 +1567,7 @@ goodix_device_context_free (GoodixDeviceContext              *ctx,
+ 
+   g_clear_handle_id (&ctx->login_deadline, g_source_remove);
+   g_clear_handle_id (&ctx->release_watchdog, g_source_remove);
++  g_clear_handle_id (&ctx->enroll_watchdog, g_source_remove);
+ #ifdef GOODIX_LIBFPRINT_CHICAGO
+   goodix_chicago_clear_binding (ctx->chicago);
+ #endif
+@@ -1884,6 +1889,7 @@ goodix_device_context_release_epoch_objects (GoodixDeviceContext *ctx)
+   ctx->secure_session = NULL;
+   goodix_tls_server_free (ctx->tls_server);
+   ctx->tls_server = NULL;
++  g_clear_handle_id (&ctx->enroll_watchdog, g_source_remove);
+   goodix_enrollment_fpi_usb_binding_free (ctx->enrollment_binding);
+   ctx->enrollment_binding = NULL;
+   goodix_enrollment_post_tls_events_free (ctx->pending_enrollment_events);
+@@ -2177,6 +2183,7 @@ goodix_device_context_set_terminal_fence (GoodixDeviceContext *ctx)
+ {
+   ctx->terminal_fence = TRUE;
+   g_clear_handle_id (&ctx->release_watchdog, g_source_remove);
++  g_clear_handle_id (&ctx->enroll_watchdog, g_source_remove);
+   goodix_enrollment_fpi_usb_binding_cancel (
+     ctx->enrollment_binding, "GoodixDeviceContext terminal fence");
+   if (ctx->secure_session != NULL &&
+@@ -2217,12 +2224,42 @@ goodix_device_context_is_stale_or_fenced (GoodixDeviceContext *ctx)
+   return ctx->terminal_fence || ctx->generation == 0;
+ }
+ 
++static const gchar *
++framework_state_name (FpiImageDeviceState state)
++{
++  switch (state)
++    {
++    case FPI_IMAGE_DEVICE_STATE_INACTIVE: return "INACTIVE";
++    case FPI_IMAGE_DEVICE_STATE_ACTIVATING: return "ACTIVATING";
++    case FPI_IMAGE_DEVICE_STATE_DEACTIVATING: return "DEACTIVATING";
++    case FPI_IMAGE_DEVICE_STATE_IDLE: return "IDLE";
++    case FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON: return "AWAIT_FINGER_ON";
++    case FPI_IMAGE_DEVICE_STATE_CAPTURE: return "CAPTURE";
++    case FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF: return "AWAIT_FINGER_OFF";
++    }
++  return "UNKNOWN";
++}
++
+ static void
+ goodix_device_context_maybe_rearm (GoodixDeviceContext *ctx)
+ {
+   if (goodix_device_context_is_stale_or_fenced (ctx))
+     return;
+ 
++  if (ctx->enrollment_binding != NULL &&
++      goodix_enrollment_fpi_usb_binding_zero_audit (
++        ctx->enrollment_binding)->awaiting_sample_request &&
++      (!ctx->release_tail_complete || !ctx->fresh_down_table ||
++       ctx->handling_enrollment_a0 ||
++       ctx->last_framework_state != FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON))
++    g_message ("GOODIX_ENROLL_STEP step=ZERO_SAMPLE_DEFERRED "
++               "framework_state=%s handling_a0=%u release_tail=%u "
++               "fresh_down=%u",
++               framework_state_name (ctx->last_framework_state),
++               (guint) ctx->handling_enrollment_a0,
++               (guint) ctx->release_tail_complete,
++               (guint) ctx->fresh_down_table);
++
+   if (!ctx->release_tail_complete || !ctx->fresh_down_table)
+     return;
+ 
+@@ -2895,6 +2932,47 @@ release_watchdog_arm (GoodixDeviceContext *ctx)
+     GOODIX_POST_TLS_RELEASE_DEADLINE_SECONDS, release_watchdog_expired, ctx);
+ }
+ 
++/* Debian port: bounded enrollment contact.  Armed at every accepted
++ * finger-down; inert once the graph is back to waiting for the next finger.
++ * On expiry the enrollment fails closed through the ordinary terminal path
++ * instead of freezing between two stages. */
++static gboolean
++enroll_watchdog_expired (gpointer data)
++{
++  GoodixDeviceContext *ctx = data;
++  g_autoptr(GError) error = NULL;
++
++  ctx->enroll_watchdog = 0;
++  if (ctx->terminal_fence || ctx->generation == 0 ||
++      ctx->generation != ctx->enroll_watchdog_generation ||
++      ctx->enrollment_binding == NULL)
++    return G_SOURCE_REMOVE;
++  if (!goodix_enrollment_fpi_usb_binding_contact_timeout (
++        ctx->enrollment_binding, &error))
++    return G_SOURCE_REMOVE;
++  g_message ("GOODIX_ENROLL_WATCHDOG event=timeout framework_state=%s "
++             "release_tail=%u fresh_down=%u in_outstanding=%u "
++             "out_outstanding=%u",
++             framework_state_name (ctx->last_framework_state),
++             (guint) ctx->release_tail_complete,
++             (guint) ctx->fresh_down_table,
++             goodix_fpi_usb_backend_get_outstanding (ctx->fpi_usb_backend),
++             goodix_fpi_usb_backend_get_out_outstanding (ctx->fpi_usb_backend));
++  context_protocol_failure (ctx, error);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++enroll_watchdog_arm (GoodixDeviceContext *ctx)
++{
++  g_clear_handle_id (&ctx->enroll_watchdog, g_source_remove);
++  if (ctx->terminal_fence || ctx->generation == 0)
++    return;
++  ctx->enroll_watchdog_generation = ctx->generation;
++  ctx->enroll_watchdog = g_timeout_add_seconds (
++    GOODIX_ENROLLMENT_CONTACT_DEADLINE_SECONDS, enroll_watchdog_expired, ctx);
++}
++
+ static gboolean
+ login_deadline (gpointer data)
+ {
+@@ -3770,6 +3848,7 @@ context_enrollment_contact (guint      stage_index,
+     }
+   if (present)
+     {
++      enroll_watchdog_arm (ctx);
+       if (!ctx->operator_epoch)
+         goodix_device_context_emit_finger_down (ctx);
+     }
+diff --git a/libfprint-driver/tests/test_goodix_enrollment_a0.c b/libfprint-driver/tests/test_goodix_enrollment_a0.c
+index eaffc7a..faf8ec6 100644
+--- a/libfprint-driver/tests/test_goodix_enrollment_a0.c
++++ b/libfprint-driver/tests/test_goodix_enrollment_a0.c
+@@ -514,6 +514,126 @@ request_sample (Fixture *f)
+   g_assert_no_error (error);
+ }
+ 
++static void irq80_fixture_init (Fixture *f);
++
++/* Debian port: a contact that stops advancing must fail closed. */
++static void
++assert_contact_timeout (Fixture *f, const gchar *waiting)
++{
++  g_autoptr(GError) error = NULL;
++  guint commands[256];
++  guint images = f->images;
++  guint rejected = f->audit.rejected_inbound_count;
++
++  memcpy (commands, f->commands, sizeof commands);
++  g_assert_true (goodix_enrollment_post_tls_events_contact_in_progress (f->events));
++  g_assert_true (goodix_enrollment_fpi_usb_binding_contact_timeout (f->binding, &error));
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
++  g_assert_nonnull (strstr (error->message, waiting));
++  g_assert_true (goodix_enrollment_post_tls_events_is_failed (f->events));
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f->events), ==,
++                   GOODIX_ENROLLMENT_EVENT_NONE);
++  g_assert_false (goodix_enrollment_post_tls_events_contact_in_progress (f->events));
++  /* The deadline itself sends nothing, delivers nothing, rejects no frame. */
++  g_assert_cmpmem (commands, sizeof commands, f->commands, sizeof f->commands);
++  g_assert_cmpuint (f->images, ==, images);
++  g_assert_cmpuint (f->audit.rejected_inbound_count, ==, rejected);
++  g_assert_cmpuint (goodix_fpi_usb_backend_get_real_submit_count (f->backend), ==, 0u);
++  /* A late or repeated deadline is inert. */
++  g_clear_error (&error);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_contact_timeout (f->binding, &error));
++  g_assert_no_error (error);
++}
++
++/* The field report: stage N delivered, N-1 inter-stage rearms, then silence
++ * because the finger-up IRQ 0x0200 never arrives. */
++static void
++test_contact_timeout_finger_up (gconstpointer data)
++{
++  guint stage = GPOINTER_TO_UINT (data);
++  g_autoptr(GBytes) late = irq_frame (0x34, 0x0200, 0u, 16u);
++  Fixture f;
++
++  reach_sample (&f, stage);
++  accept_irq (&f, 0x36, 0x0100, 0x002f);
++  ack (&f, 0x20);
++  feed_b0 (&f, FALSE);
++  ack (&f, 0x34);
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f.events), ==,
++                   GOODIX_ENROLLMENT_EVENT_IRQ0200);
++  g_assert_cmpuint (f.images, ==, stage);
++  g_assert_cmpuint (f.audit.lifecycle.plan.pipeline.protocol.completed_stage_count, ==, stage);
++  g_assert_cmpuint (f.audit.lifecycle.plan.pipeline.protocol.observed_primary_stage_count, ==, stage);
++  g_assert_cmpuint (f.audit.lifecycle.plan.inter_stage_rearm_count, ==, stage - 1u);
++  assert_contact_timeout (&f, "IRQ0200");
++  /* The finger-up that comes after the deadline cannot revive the graph. */
++  reject_without_progress (&f, late, NULL, FALSE);
++  g_assert_cmpuint (f.audit.lifecycle.plan.inter_stage_rearm_count, ==, stage - 1u);
++  fixture_clear (&f);
++}
++
++/* Same audit signature, other wait: zero-mask recovery delivered the stage and
++ * the next sample request never comes from the framework. */
++static void
++test_contact_timeout_zero_window (void)
++{
++  g_autoptr(GError) error = NULL;
++  const GoodixZeroMaskRecoveryAudit *z;
++  Fixture f;
++
++  reach_recovery (&f, 3u, 0u);
++  accept_irq (&f, 0x36, 0x0100, 0u);
++  z = goodix_enrollment_fpi_usb_binding_zero_audit (f.binding);
++  g_assert_true (z->awaiting_sample_request);
++  g_assert_cmpuint (f.audit.lifecycle.plan.pipeline.protocol.completed_stage_count, ==, 3u);
++  g_assert_cmpuint (f.audit.lifecycle.plan.inter_stage_rearm_count, ==, 2u);
++  assert_contact_timeout (&f, "framework not ready");
++  g_assert_false (z->awaiting_sample_request);
++  g_assert_false (z->stale_window_open);
++  g_assert_false (goodix_enrollment_fpi_usb_binding_request_zero_sample (f.binding, &error));
++  g_assert_nonnull (error);
++  fixture_clear (&f);
++}
++
++/* Waiting for the next finger is unbounded on purpose: the deadline does
++ * nothing there, including while an IRQ0080 rearm is in flight. */
++static void
++test_contact_timeout_inert_between_contacts (void)
++{
++  g_autoptr(GError) error = NULL;
++  Fixture f;
++
++  irq80_fixture_init (&f);
++  g_assert_false (goodix_enrollment_post_tls_events_contact_in_progress (f.events));
++  g_assert_false (goodix_enrollment_fpi_usb_binding_contact_timeout (f.binding, &error));
++  g_assert_no_error (error);
++
++  accept_irq (&f, 0x32, 0x0080, 0u);
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f.events), ==,
++                   GOODIX_ENROLLMENT_EVENT_COMMAND_32);
++  g_assert_false (goodix_enrollment_post_tls_events_contact_in_progress (f.events));
++  g_assert_false (goodix_enrollment_fpi_usb_binding_contact_timeout (f.binding, &error));
++  g_assert_no_error (error);
++  ack (&f, 0x32);
++
++  begin_contact (&f, 1u);
++  g_assert_true (goodix_enrollment_post_tls_events_contact_in_progress (f.events));
++  finish_contact (&f, 1u, 0x002f);
++  g_assert_cmpint (goodix_enrollment_post_tls_events_get_expected_event (f.events), ==,
++                   GOODIX_ENROLLMENT_EVENT_IRQ2);
++  g_assert_false (goodix_enrollment_post_tls_events_contact_in_progress (f.events));
++  g_assert_false (goodix_enrollment_fpi_usb_binding_contact_timeout (f.binding, &error));
++  g_assert_no_error (error);
++  g_assert_false (goodix_enrollment_post_tls_events_is_failed (f.events));
++
++  /* The graph is untouched: the next contact runs normally. */
++  begin_contact (&f, 2u);
++  finish_contact (&f, 2u, 0x002f);
++  g_assert_cmpuint (f.images, ==, 2u);
++  g_assert_cmpuint (f.up_count, ==, 2u);
++  fixture_clear (&f);
++}
++
+ static void
+ test_recovery_stage (gconstpointer data)
+ {
+@@ -1369,6 +1489,14 @@ main (int argc, char **argv)
+       g_autofree gchar *path = g_strdup_printf ("/enrollment-a0/zero-raw-invalid/word-%u", i);
+       g_test_add_data_func (path, GUINT_TO_POINTER (i), test_zero_raw_invalid);
+     }
++  g_test_add_data_func ("/debian/contact-timeout/finger-up-stage-2",
++                        GUINT_TO_POINTER (2u), test_contact_timeout_finger_up);
++  g_test_add_data_func ("/debian/contact-timeout/finger-up-stage-5",
++                        GUINT_TO_POINTER (5u), test_contact_timeout_finger_up);
++  g_test_add_func ("/debian/contact-timeout/zero-window",
++                   test_contact_timeout_zero_window);
++  g_test_add_func ("/debian/contact-timeout/inert-between-contacts",
++                   test_contact_timeout_inert_between_contacts);
+   g_test_add_func ("/enrollment-a0/cancel-before-zero", test_cancel_before_zero);
+   g_test_add_func ("/enrollment-a0/zero-after-terminal", test_zero_after_terminal);
+   for (guint i = 0; i < G_N_ELEMENTS (invalid); i++)

@@ -1,0 +1,19 @@
+Package: @PACKAGE@
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Local Debian port <root@localhost>
+Installed-Size: @SIZE@
+Depends: @DEPENDS@
+Recommends: libpam-fprintd
+Section: libs
+Priority: optional
+Homepage: https://github.com/sorguido/goodix-27c6-5125
+Description: Goodix 27c6:5125 fingerprint reader support for fprintd
+ Private libfprint build with the Goodix USB 27c6:5125 driver (firmware
+ GF_ST411SEC_APP_12509 or GF_ST411SEC_APP_12508) and the native ChicagoHS
+ matcher, from the goodix-27c6-5125 project, ported to Debian.
+ .
+ The stock fprintd service loads this library through a systemd drop-in
+ (LD_LIBRARY_PATH); the system libfprint package is left untouched. The
+ reader initializes and pairs itself on first use. To use fingerprints for
+ login, sudo and screen unlocking: pam-auth-update --enable fprintd
